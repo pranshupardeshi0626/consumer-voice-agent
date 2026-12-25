@@ -1,0 +1,25 @@
+/* Single minimal stylesheet for Consumer Voice Control Tower (no custom JS). */
+
+.cva-banner {
+    border: 1px solid rgba(15, 118, 110, 0.35);
+    background: rgba(15, 118, 110, 0.08);
+    border-radius: 8px;
+    padding: 0.55rem 0.9rem;
+    font-size: 0.88rem;
+    margin-bottom: 1rem;
+}
+
+.cva-source-id {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.8rem;
+    padding: 0.1rem 0.45rem;
+    border-radius: 4px;
+    background: rgba(100, 116, 139, 0.16);
+}
+
+.cva-card {
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 10px;
+    padding: 0.9rem 1.05rem;
+    margin-bottom: 0.85rem;
+}

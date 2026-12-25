@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: cva-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-consumer_voice}
+      POSTGRES_USER: ${POSTGRES_USER:-cva_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cva_local_dev_password}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - cva_pgdata:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cva_user} -d ${POSTGRES_DB:-consumer_voice}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  cva_pgdata:

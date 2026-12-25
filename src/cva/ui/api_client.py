@@ -1,0 +1,107 @@
+"""HTTP client used by Streamlit UI to call FastAPI (NO database imports allowed)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+
+class APIError(RuntimeError):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class ControlTowerClient:
+    """Thin API client wrapping FastAPI endpoints with Bearer JWT auth."""
+
+    def __init__(self, base_url: str, token: str | None = None, timeout: float = 15.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+
+    def _headers(self) -> dict[str, str]:
+        if not self.token:
+            return {}
+        return {"Authorization": f"Bearer {self.token}"}
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        url = f"{self.base_url}{path}"
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.request(method, url, headers=self._headers(), **kwargs)
+        if resp.status_code >= 400:
+            try:
+                detail = str(resp.json().get("detail", resp.text))
+            except ValueError:
+                detail = resp.text
+            raise APIError(resp.status_code, detail)
+        return resp.json()
+
+    def login(self, email: str, password: str) -> dict[str, Any]:
+        return self._request("POST", "/api/auth/login", json={"email": email, "password": password})
+
+    def get_overview(self) -> dict[str, Any]:
+        return self._request("GET", "/api/overview")
+
+    def list_products(self) -> dict[str, Any]:
+        return self._request("GET", "/api/products")
+
+    def get_product(self, parent_asin: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/products/{parent_asin}")
+
+    def compare_products(self, asins: list[str]) -> dict[str, Any]:
+        return self._request("GET", "/api/compare", params={"asins": ",".join(asins)})
+
+    def list_alerts(self, status: str | None = None, severity: str | None = None) -> dict[str, Any]:
+        params = {k: v for k, v in {"status": status, "severity": severity}.items() if v}
+        return self._request("GET", "/api/alerts", params=params)
+
+    def list_investigations(self) -> dict[str, Any]:
+        return self._request("GET", "/api/investigations")
+
+    def get_investigation(self, investigation_id: int) -> dict[str, Any]:
+        return self._request("GET", f"/api/investigations/{investigation_id}")
+
+    def submit_decision(
+        self, investigation_id: int, decision: str, comment: str
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/investigations/{investigation_id}/decisions",
+            json={"decision": decision, "comment": comment},
+        )
+
+    def create_ticket(
+        self,
+        *,
+        approval_id: int,
+        title: str,
+        body: str,
+        priority: str,
+        cited_sources: list[str],
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/tickets",
+            json={
+                "approval_id": approval_id,
+                "title": title,
+                "body": body,
+                "priority": priority,
+                "cited_sources": cited_sources,
+            },
+        )
+
+    def list_tickets(self) -> dict[str, Any]:
+        return self._request("GET", "/api/tickets")
+
+    def list_approvals(self) -> dict[str, Any]:
+        return self._request("GET", "/api/approvals")
+
+    def list_briefs(self) -> dict[str, Any]:
+        return self._request("GET", "/api/briefs")
+
+    def get_quality(self) -> dict[str, Any]:
+        return self._request("GET", "/api/quality")

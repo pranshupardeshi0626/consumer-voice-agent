@@ -1,0 +1,32 @@
+# Secrets & local config
+.env
+.env.local
+
+# Raw & large data (NEVER commit raw Amazon data or user IDs)
+data/raw/
+*.jsonl.gz
+*.jsonl
+*.parquet
+data/cache/
+
+# Local eval files (keep README/instructions, ignore generated samples with review text if desired;
+# actually sample CSV has no user_id, keep it ignored by default or commit only metrics)
+data/eval/*.csv
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Logs / DB volumes
+*.log
+pgdata/

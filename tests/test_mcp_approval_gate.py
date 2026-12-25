@@ -1,0 +1,178 @@
+"""Tests for Phase 7 MCP server surface and code-enforced human approval gate."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from typing import Any, Self
+
+import pytest
+
+from cva.mcp_server.server import create_mcp_server
+from cva.mcp_server.tools import ApprovalRequiredError, create_ticket_gated
+
+
+class _FakeCursor:
+    def __init__(self, approval_row: dict[str, Any] | None, existing_ticket: dict[str, Any] | None = None) -> None:
+        self.approval_row = approval_row
+        self.existing_ticket = existing_ticket
+        self._last_result: dict[str, Any] | None = None
+        self.inserted_tickets: list[tuple[Any, ...]] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        norm = " ".join(sql.lower().split())
+        if "from approvals a" in norm:
+            self._last_result = self.approval_row
+        elif "from tickets where approval_id" in norm:
+            self._last_result = self.existing_ticket
+        elif "insert into tickets" in norm:
+            self.inserted_tickets.append(params)
+            self._last_result = {
+                "ticket_id": 42,
+                "approval_id": params[0],
+                "investigation_id": params[1],
+                "parent_asin": params[2],
+                "title": params[3],
+                "priority": params[5],
+                "status": "open",
+                "created_at": datetime(2023, 9, 1, 12, 0, 0),
+            }
+        else:
+            self._last_result = None
+
+    def fetchone(self) -> dict[str, Any] | None:
+        return self._last_result
+
+
+class _FakeConn:
+    def __init__(self, approval_row: dict[str, Any] | None, existing_ticket: dict[str, Any] | None = None) -> None:
+        self.cur = _FakeCursor(approval_row, existing_ticket)
+        self.committed = False
+
+    def cursor(self) -> _FakeCursor:
+        return self.cur
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+def test_mcp_server_exposes_only_four_allowed_tools_and_no_approval_tool() -> None:
+    server = create_mcp_server()
+    tools = asyncio.run(server.list_tools())
+    names = {t.name for t in tools}
+    assert names == {"search_reviews", "get_trend", "compare_products", "create_ticket"}
+    # Explicitly confirm zero approval-writing tools exist
+    assert not any("approve" in n or "approval" in n for n in names)
+
+
+@pytest.mark.parametrize("bad_id", [None, 0, -5, True])
+def test_create_ticket_blocks_invalid_approval_id(bad_id: Any) -> None:
+    conn = _FakeConn(approval_row=None)
+    with pytest.raises(ApprovalRequiredError):
+        create_ticket_gated(conn, approval_id=bad_id, title="T", body="B")  # type: ignore[arg-type]
+    assert conn.cur.inserted_tickets == []
+
+
+def test_create_ticket_blocks_missing_approval_record() -> None:
+    conn = _FakeConn(approval_row=None)
+    with pytest.raises(ApprovalRequiredError, match="does not exist"):
+        create_ticket_gated(conn, approval_id=999, title="T", body="B")
+    assert conn.cur.inserted_tickets == []
+
+
+@pytest.mark.parametrize("decision", ["rejected", "needs_evidence"])
+def test_create_ticket_blocks_non_approved_decisions(decision: str) -> None:
+    conn = _FakeConn(
+        approval_row={
+            "approval_id": 5,
+            "investigation_id": 1,
+            "alert_id": None,
+            "decision": decision,
+            "decided_by": "ananya",
+            "decision_source": "human_ui",
+            "parent_asin": "B00347UJQQ",
+        }
+    )
+    with pytest.raises(ApprovalRequiredError, match=decision):
+        create_ticket_gated(conn, approval_id=5, title="T", body="B")
+    assert conn.cur.inserted_tickets == []
+
+
+@pytest.mark.parametrize("source", ["agent", "mcp", "system", ""])
+def test_create_ticket_blocks_non_human_decision_source(source: str) -> None:
+    conn = _FakeConn(
+        approval_row={
+            "approval_id": 6,
+            "investigation_id": 1,
+            "alert_id": None,
+            "decision": "approved",
+            "decided_by": "ananya",
+            "decision_source": source,
+            "parent_asin": "B00347UJQQ",
+        }
+    )
+    with pytest.raises(ApprovalRequiredError, match="decision_source"):
+        create_ticket_gated(conn, approval_id=6, title="T", body="B")
+
+
+@pytest.mark.parametrize("decider", ["", "agent", "LLM", "bot", "system"])
+def test_create_ticket_blocks_agent_decided_by_names(decider: str) -> None:
+    conn = _FakeConn(
+        approval_row={
+            "approval_id": 7,
+            "investigation_id": 1,
+            "alert_id": None,
+            "decision": "approved",
+            "decided_by": decider,
+            "decision_source": "human_ui",
+            "parent_asin": "B00347UJQQ",
+        }
+    )
+    with pytest.raises(ApprovalRequiredError, match="human reviewer"):
+        create_ticket_gated(conn, approval_id=7, title="T", body="B")
+
+
+def test_create_ticket_succeeds_for_human_approval_and_is_idempotent() -> None:
+    approval = {
+        "approval_id": 10,
+        "investigation_id": 1,
+        "alert_id": None,
+        "decision": "approved",
+        "decided_by": "qa_lead_priya",
+        "decision_source": "human_ui",
+        "parent_asin": "B00347UJQQ",
+    }
+    conn = _FakeConn(approval_row=approval)
+    t1 = create_ticket_gated(
+        conn,
+        approval_id=10,
+        title="Inspect seal line",
+        body="Check recent packaging batch.",
+        priority="high",
+        cited_sources=["REV:149013"],
+    )
+    assert t1["ticket_id"] == 42
+    assert t1["already_existed"] is False
+    assert conn.committed is True
+
+    # Re-calling with same approval_id returns existing ticket without inserting again
+    existing = {
+        "ticket_id": 42,
+        "approval_id": 10,
+        "investigation_id": 1,
+        "parent_asin": "B00347UJQQ",
+        "title": "Inspect seal line",
+        "priority": "high",
+        "status": "open",
+        "created_at": datetime(2023, 9, 1, 12, 0, 0),
+    }
+    conn2 = _FakeConn(approval_row=approval, existing_ticket=existing)
+    t2 = create_ticket_gated(conn2, approval_id=10, title="Inspect seal line", body="Check.")
+    assert t2["already_existed"] is True
+    assert conn2.cur.inserted_tickets == []
