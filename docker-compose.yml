@@ -18,5 +18,99 @@ services:
       timeout: 5s
       retries: 10
 
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cva-app:local
+    container_name: cva-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # Override host/port for Docker internal networking (container-to-container)
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    ports:
+      - "8000:8000"
+    volumes:
+      # Read-only mount so /api/quality reflects real local labeling_sample.csv status
+      - ./data/eval:/app/data/eval:ro
+    command: ["uvicorn", "cva.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  ui:
+    image: cva-app:local
+    container_name: cva-ui
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    # Architectural boundary enforced at container level: UI receives NO database credentials.
+    environment:
+      API_BASE_URL: http://api:8000
+    ports:
+      - "${UI_PORT:-8502}:8501"
+    command:
+      [
+        "streamlit",
+        "run",
+        "src/cva/ui/app.py",
+        "--server.address=0.0.0.0",
+        "--server.port=8501",
+        "--server.headless=true",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  replay:
+    image: cva-app:local
+    container_name: cva-replay
+    profiles: ["replay"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    command:
+      [
+        "python",
+        "scripts/run_replay.py",
+        "--start-month",
+        "2023-01-01",
+        "--end-month",
+        "2023-09-01",
+        "--scheduled",
+        "--interval-seconds",
+        "2",
+      ]
+
 volumes:
   cva_pgdata:

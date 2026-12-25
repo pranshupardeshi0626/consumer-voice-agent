@@ -1,0 +1,31 @@
+# Secrets & local config (NEVER copy into Docker images)
+.env
+.env.local
+
+# Git & editor
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+# Python caches & local virtualenv
+.venv
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.ruff_cache
+
+# Raw & large datasets (never bake ~2 GB raw data into images)
+data/raw
+*.jsonl.gz
+*.jsonl
+*.parquet
+data/cache
+data/eval/*.csv
+
+# Local logs / volumes
+*.log
+pgdata
+README.md

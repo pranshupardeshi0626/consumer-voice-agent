@@ -58,11 +58,16 @@ Copy-Item .env.example .env
 # VIEWER_PASSWORD, and APPROVER_PASSWORD.
 ```
 
-### 3. Start PostgreSQL + pgvector
+### 3. Run the Full Stack with Docker Compose
 ```powershell
-docker compose up -d --wait
+docker compose up -d --build --wait
 ```
-*(Exposed on host port `5433` by default to avoid conflicting with a local Windows PostgreSQL service on `5432`.)*
+This starts all three containers sharing the existing `cva_pgdata` volume (non-root `appuser` in `cva-app:local`):
+* **PostgreSQL + pgvector:** `localhost:5433` *(host port `5433` avoids conflicting with a local Windows PostgreSQL service on `5432`)*
+* **FastAPI Control Tower API:** `http://localhost:8000/health` and `http://localhost:8000/docs`
+* **Streamlit + Plotly UI:** `http://localhost:8502` *(host port `${UI_PORT:-8502}`; receives **zero** DB credentials — only `API_BASE_URL=http://api:8000`)*
+
+*(Optional scheduled replay container: `docker compose --profile replay up replay`.)*
 
 ### 4. Run Pipeline Phases
 ```powershell
