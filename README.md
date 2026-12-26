@@ -119,7 +119,7 @@ docker compose up -d --build --wait
 | `monthly_metrics` / `alerts` | `498` / `49` | `3` critical, `30` high, `16` warning (`21` cold-start `2023-01` alerts + `28` real 3-month baseline spikes; UI filter toggles `49 → 28`) |
 | `investigations` | `1` | `B00347UJQQ` (Slim Jim): 3 steps, 0 retries, `pass`, 4 verified review citations, 0 false recall claims |
 | `weekly_briefs` / `job_runs` | `44` / `15` | Jan–Sep 2023 historical replay weeks; reruns produced `0` duplicate alerts and `0` duplicate briefs |
-| Human evaluation CSV | `0 / 200` labeled | Precision/recall intentionally **unreported** until human labeling is complete |
+| Tagging accuracy | Not yet validated | No accuracy/precision/recall scores published yet |
 | Automated tests & lint | `77 passed` / clean | Includes RBAC, approval gating, superseded-approval concurrency, prompt injection, recall regressions, and native-UI/API-only invariants |
 
 ### Real Bugs Caught & Fixed During Live Testing
@@ -142,7 +142,7 @@ docker compose up -d --build --wait
 
 ## Honest Limitations
 1. **Historical cutoff (September 2023):** Data ends `2023-09-07`, and review volume drops >50% after March 2023 (`1,355` in Mar → `609` in Apr → `142` in Aug → `5` in Sep). Not live monitoring.
-2. **Human evaluation pending (`0 / 200`):** No accuracy/precision/recall numbers are claimed until `data/eval/labeling_sample.csv` is labeled by hand and scored against the keyword baseline.
+2. **Tagging accuracy: not yet validated.** No accuracy, precision, or recall metrics are published yet.
 3. **Partial embedding coverage (`970 / 1,407` = `68.9%`):** Paused on Gemini's free-tier daily quota (`1,000` texts/day).
 4. **Cold-start `2023-01` alerts:** Because tagging starts at `2023-01-01`, `21 / 49` alerts have `baseline_avg_count = 0.00`. Use the UI filter to hide them or tag `2022-10 → 2022-12`.
 5. **`4–5★` reviews untagged:** Zero `4–5★` reviews are tagged, which can miss defects buried inside mixed high-rating reviews.
