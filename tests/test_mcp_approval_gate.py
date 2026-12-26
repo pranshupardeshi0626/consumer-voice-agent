@@ -238,3 +238,42 @@ def test_create_ticket_rejects_unknown_cited_sources() -> None:
             cited_sources=["REV:999999999"],
         )
     assert conn.cur.inserted_tickets == []
+
+
+def test_simultaneous_approvals_only_latest_decision_can_mint_ticket() -> None:
+    """Two concurrent threads race on approval_id=10 (approved) vs 11 (rejected); only latest wins."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(2)
+    older_approved = {
+        "approval_id": 10,
+        "investigation_id": 1,
+        "alert_id": None,
+        "decision": "approved",
+        "decided_by": "approver_a",
+        "decision_source": "human_ui",
+        "parent_asin": "B00347UJQQ",
+    }
+    newer_rejected = {
+        "approval_id": 11,
+        "investigation_id": 1,
+        "alert_id": None,
+        "decision": "rejected",
+        "decided_by": "approver_b",
+        "decision_source": "human_ui",
+        "parent_asin": "B00347UJQQ",
+    }
+
+    def attempt(row: dict[str, Any]) -> str:
+        barrier.wait()
+        conn = _FakeConn(approval_row=row, latest_approval={"approval_id": 11, "decision": "rejected"})
+        try:
+            create_ticket_gated(conn, approval_id=row["approval_id"], title="T", body="B")
+            return "created"
+        except ApprovalRequiredError:
+            return "blocked"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, [older_approved, newer_rejected]))
+    assert results == ["blocked", "blocked"]
