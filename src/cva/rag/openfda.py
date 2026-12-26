@@ -10,6 +10,7 @@ Safety & grounding rule:
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -39,6 +40,8 @@ _STOP_WORDS = {
     "pure", "whole", "real", "fresh", "premium", "serving", "servings", "net", "sold",
     "individually", "wrapped", "pieces", "gram", "grams", "unit", "units", "made",
     "product", "flavors", "variety", "assorted", "item",
+    # Processing descriptors commonly listed inside ingredient lists of unrelated SKUs
+    "dried", "sun", "roasted", "toasted", "powder", "powdered", "ground", "sliced",
 }
 
 
@@ -162,17 +165,32 @@ def fetch_openfda_recalls(
     if api_key:
         params["api_key"] = api_key
 
-    resp = requests.get(OPENFDA_ENFORCEMENT_URL, params=params, timeout=timeout_seconds)
-    if resp.status_code == 404:
-        # openFDA returns HTTP 404 when a valid search yields zero records
-        return []
-    if not resp.ok:
-        # Never include full URL (which may contain api_key) in error messages
-        raise RuntimeError(
-            f"openFDA request failed with HTTP {resp.status_code} for query={clean_q!r}"
-        )
-    payload = resp.json()
-    return list(payload.get("results") or [])
+    last_err: str = ""
+    for attempt in range(3):
+        try:
+            resp = requests.get(OPENFDA_ENFORCEMENT_URL, params=params, timeout=timeout_seconds)
+        except requests.RequestException as exc:
+            last_err = type(exc).__name__
+            if attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            raise RuntimeError(f"openFDA network error ({last_err}) for query={clean_q!r}") from exc
+
+        if resp.status_code == 404:
+            # openFDA returns HTTP 404 when a valid search yields zero records
+            return []
+        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(0.5 * (2**attempt))
+            continue
+        if not resp.ok:
+            # Never include full URL (which may contain api_key) in error messages
+            raise RuntimeError(
+                f"openFDA request failed with HTTP {resp.status_code} for query={clean_q!r}"
+            )
+        payload = resp.json()
+        return list(payload.get("results") or [])
+
+    raise RuntimeError(f"openFDA request exhausted retries for query={clean_q!r}")
 
 
 def upsert_recalls_and_links(

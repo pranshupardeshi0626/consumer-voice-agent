@@ -7,6 +7,7 @@ from pathlib import Path
 
 from cva.config import get_settings
 from cva.db import get_conn
+from cva.eval.baseline import classify_keyword_baseline
 from cva.eval.metrics import compute_metrics, load_human_labels
 from cva.tagging.pipeline import PROMPT_VERSION
 
@@ -81,13 +82,41 @@ def main() -> None:
     print(f"Quote verified  : {_fmt(report.quote_verified_rate)}")
     print(f"Macro P / R / F1: {_fmt(report.macro_precision)} / {_fmt(report.macro_recall)} / {_fmt(report.macro_f1)}")
 
-    print("\n=== PER-CLASS METRICS ===")
+    print("\n=== PER-CLASS METRICS (LLM) ===")
     print(f"{'complaint_type':<20} {'supp':>5} {'pred':>5} {'tp':>4} {'fp':>4} {'fn':>4} {'prec':>6} {'rec':>6} {'f1':>6}")
     for m in report.per_class:
         print(
             f"{m.label:<20} {m.support:>5} {m.predicted:>5} {m.tp:>4} {m.fp:>4} {m.fn:>4} "
             f"{_fmt(m.precision):>6} {_fmt(m.recall):>6} {_fmt(m.f1):>6}"
         )
+
+    # Side-by-side simple keyword baseline on the exact same scored reviews
+    with get_conn(settings) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT review_id, title, text FROM reviews WHERE review_id = ANY(%s)",
+            (list(preds.keys()),),
+        )
+        rev_texts = {int(r["review_id"]): (r["title"] or "", r["text"] or "") for r in cur.fetchall()}
+
+    base_pairs: list[tuple[str, str, str, str, bool]] = []
+    for rid, (h_type, h_sev) in human_labels.items():
+        if rid not in preds or rid not in rev_texts:
+            continue
+        t, x = rev_texts[rid]
+        base_pred = classify_keyword_baseline(t, x)
+        base_pairs.append((h_type, base_pred, h_sev, "", True))
+
+    base_report = compute_metrics(base_pairs, csv_rows=total_rows, labeled_rows=len(human_labels))
+    print("\n=== LLM VS KEYWORD BASELINE (SAME SCORED REVIEWS) ===")
+    print(f"{'Model':<26} {'Acc':>6} {'Macro-P':>8} {'Macro-R':>8} {'Macro-F1':>9}")
+    print(
+        f"{model:<26} {_fmt(report.accuracy):>6} {_fmt(report.macro_precision):>8} "
+        f"{_fmt(report.macro_recall):>8} {_fmt(report.macro_f1):>9}"
+    )
+    print(
+        f"{'keyword_regex_baseline':<26} {_fmt(base_report.accuracy):>6} {_fmt(base_report.macro_precision):>8} "
+        f"{_fmt(base_report.macro_recall):>8} {_fmt(base_report.macro_f1):>9}"
+    )
 
 
 if __name__ == "__main__":

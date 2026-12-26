@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+from cva.eval.baseline import classify_keyword_baseline
 from cva.eval.metrics import compute_metrics, load_human_labels
 from cva.eval.sampling import LABELING_COLUMNS, write_blank_labeling_csv
 
@@ -95,3 +96,13 @@ def test_compute_metrics_handles_empty_pairs() -> None:
     assert report.accuracy is None
     assert report.macro_precision is None
     assert report.per_class == []
+
+
+def test_keyword_baseline_prioritizes_safety_and_handles_no_complaint() -> None:
+    assert classify_keyword_baseline("Terrible", "Box was crushed and I found mold inside") == "safety_illness"
+    assert classify_keyword_baseline("Old", "Expired two months ago") == "expired_stale"
+    assert classify_keyword_baseline("Broken jar", "Lid arrived unsealed and leaking") == "packaging_damage"
+    assert classify_keyword_baseline("Missing", "Wrong flavor and only received half") == "wrong_missing_item"
+    assert classify_keyword_baseline("Too bitter", "Awful taste compared to before") == "quality_taste"
+    assert classify_keyword_baseline("Pricey", "Expensive and late delivery") == "other_complaint"
+    assert classify_keyword_baseline("Great!", "My family enjoys this every morning.") == "no_complaint"

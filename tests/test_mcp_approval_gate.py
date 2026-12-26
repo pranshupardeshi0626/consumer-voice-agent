@@ -13,9 +13,17 @@ from cva.mcp_server.tools import ApprovalRequiredError, create_ticket_gated
 
 
 class _FakeCursor:
-    def __init__(self, approval_row: dict[str, Any] | None, existing_ticket: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        approval_row: dict[str, Any] | None,
+        existing_ticket: dict[str, Any] | None = None,
+        latest_approval: dict[str, Any] | None = None,
+        valid_review_ids: set[int] | None = None,
+    ) -> None:
         self.approval_row = approval_row
         self.existing_ticket = existing_ticket
+        self.latest_approval = latest_approval
+        self.valid_review_ids = {149013} if valid_review_ids is None else valid_review_ids
         self._last_result: dict[str, Any] | None = None
         self.inserted_tickets: list[tuple[Any, ...]] = []
 
@@ -29,6 +37,16 @@ class _FakeCursor:
         norm = " ".join(sql.lower().split())
         if "from approvals a" in norm:
             self._last_result = self.approval_row
+        elif "from approvals where investigation_id" in norm:
+            self._last_result = self.latest_approval or (
+                {"approval_id": self.approval_row["approval_id"], "decision": self.approval_row["decision"]}
+                if self.approval_row
+                else None
+            )
+        elif "select 1 from reviews where review_id" in norm:
+            self._last_result = {"ok": 1} if int(params[0]) in self.valid_review_ids else None
+        elif "select 1 from fda_recalls where recall_number" in norm:
+            self._last_result = None
         elif "from tickets where approval_id" in norm:
             self._last_result = self.existing_ticket
         elif "insert into tickets" in norm:
@@ -51,8 +69,13 @@ class _FakeCursor:
 
 
 class _FakeConn:
-    def __init__(self, approval_row: dict[str, Any] | None, existing_ticket: dict[str, Any] | None = None) -> None:
-        self.cur = _FakeCursor(approval_row, existing_ticket)
+    def __init__(
+        self,
+        approval_row: dict[str, Any] | None,
+        existing_ticket: dict[str, Any] | None = None,
+        latest_approval: dict[str, Any] | None = None,
+    ) -> None:
+        self.cur = _FakeCursor(approval_row, existing_ticket, latest_approval)
         self.committed = False
 
     def cursor(self) -> _FakeCursor:
@@ -176,3 +199,42 @@ def test_create_ticket_succeeds_for_human_approval_and_is_idempotent() -> None:
     t2 = create_ticket_gated(conn2, approval_id=10, title="Inspect seal line", body="Check.")
     assert t2["already_existed"] is True
     assert conn2.cur.inserted_tickets == []
+
+
+def test_create_ticket_blocks_superseded_approval() -> None:
+    older_approved = {
+        "approval_id": 10,
+        "investigation_id": 1,
+        "alert_id": None,
+        "decision": "approved",
+        "decided_by": "qa_lead_priya",
+        "decision_source": "human_ui",
+        "parent_asin": "B00347UJQQ",
+    }
+    newer_rejected = {"approval_id": 11, "decision": "rejected"}
+    conn = _FakeConn(approval_row=older_approved, latest_approval=newer_rejected)
+    with pytest.raises(ApprovalRequiredError, match="superseded"):
+        create_ticket_gated(conn, approval_id=10, title="Inspect", body="Check.")
+    assert conn.cur.inserted_tickets == []
+
+
+def test_create_ticket_rejects_unknown_cited_sources() -> None:
+    approval = {
+        "approval_id": 10,
+        "investigation_id": 1,
+        "alert_id": None,
+        "decision": "approved",
+        "decided_by": "qa_lead_priya",
+        "decision_source": "human_ui",
+        "parent_asin": "B00347UJQQ",
+    }
+    conn = _FakeConn(approval_row=approval)
+    with pytest.raises(ValueError, match="cited_sources"):
+        create_ticket_gated(
+            conn,
+            approval_id=10,
+            title="Inspect",
+            body="Check.",
+            cited_sources=["REV:999999999"],
+        )
+    assert conn.cur.inserted_tickets == []

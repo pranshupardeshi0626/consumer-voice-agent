@@ -8,6 +8,7 @@ SECURITY INVARIANT:
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 from mcp.server import MCPServer
@@ -32,11 +33,13 @@ def create_mcp_server() -> MCPServer:
         query: str,
         parent_asin: str | None = None,
         complaint_type: str | None = None,
+        as_of_month: str | None = None,
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
         """Semantic search over ingested grocery reviews (pgvector). Returns cited REV:<id> rows."""
         settings = get_settings()
         emb = get_embedding_provider(settings)
+        parsed_month = date.fromisoformat(as_of_month) if as_of_month else None
         with get_conn(settings) as conn:
             return search_reviews_tool(
                 conn,
@@ -44,6 +47,7 @@ def create_mcp_server() -> MCPServer:
                 embedding_provider=emb,
                 parent_asin=parent_asin,
                 complaint_type=complaint_type,
+                as_of_month=parsed_month,
                 top_k=top_k,
             )
 

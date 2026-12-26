@@ -146,3 +146,39 @@ def test_vector_literal_and_evidence_bundle_source_ids() -> None:
         ],
     )
     assert bundle.valid_source_ids == {"REV:10", "FDA:F-1"}
+
+
+def test_fetch_openfda_recalls_retries_on_429_and_succeeds() -> None:
+    resp_429 = MagicMock(status_code=429, ok=False)
+    resp_ok = MagicMock(status_code=200, ok=True)
+    resp_ok.json.return_value = {"results": [{"recall_number": "F-1"}]}
+    with (
+        patch("cva.rag.openfda.requests.get", side_effect=[resp_429, resp_ok]) as mock_get,
+        patch("cva.rag.openfda.time.sleep"),
+    ):
+        out = fetch_openfda_recalls("Twinings")
+    assert len(out) == 1
+    assert mock_get.call_count == 2
+
+
+def test_match_recall_ignores_ingredient_processing_words_like_dried() -> None:
+    # Real false positive caught during 30-product sync: Navitas Goji Berries vs Goji Bar
+    # matched on ['dried', 'goji'] because 'dried' appeared in the bar's ingredient list.
+    recall = {
+        "recall_number": "F-1687-2016",
+        "recalling_firm": "Navitas Naturals",
+        "product_description": (
+            "Navitas Naturals Superfood Goji bar: Tangy berry, Acai, Nut Bar. "
+            "Ingredients: Organic roasted cashew, almond, dried goji berry."
+        ),
+        "code_info": "Lot 123",
+        "recall_initiation_date": "20160602",
+    }
+    m = match_recall_to_product(
+        product_title="Navitas Organics Goji Berries, 4 oz. Bag, 4 Servings - Organic, Sun-Dried",
+        product_brand="Navitas Naturals",
+        product_upc="858847000109",
+        recall=recall,
+    )
+    assert m.match_level == "contextual_only"
+    assert m.applies_to_product is False

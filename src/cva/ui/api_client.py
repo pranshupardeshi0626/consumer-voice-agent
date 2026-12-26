@@ -54,9 +54,23 @@ class ControlTowerClient:
     def compare_products(self, asins: list[str]) -> dict[str, Any]:
         return self._request("GET", "/api/compare", params={"asins": ",".join(asins)})
 
-    def list_alerts(self, status: str | None = None, severity: str | None = None) -> dict[str, Any]:
-        params = {k: v for k, v in {"status": status, "severity": severity}.items() if v}
+    def list_alerts(
+        self,
+        status: str | None = None,
+        severity: str | None = None,
+        hide_cold_start: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if status:
+            params["status"] = status
+        if severity:
+            params["severity"] = severity
+        if hide_cold_start:
+            params["hide_cold_start"] = "true"
         return self._request("GET", "/api/alerts", params=params)
+
+    def investigate_alert(self, alert_id: int) -> dict[str, Any]:
+        return self._request("POST", f"/api/alerts/{alert_id}/investigate")
 
     def list_investigations(self) -> dict[str, Any]:
         return self._request("GET", "/api/investigations")

@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import threading
+import time
+from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -58,9 +61,56 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(actual_hex, expected_hex)
 
 
+_DISALLOWED_JWT_MARKERS = ("change-me", "changeme", "secret", "password", "example", "default")
+
+
+def validate_jwt_secret(secret: str) -> None:
+    """Reject missing, short, or placeholder JWT secrets."""
+    s = (secret or "").strip()
+    if len(s) < 32:
+        raise RuntimeError("JWT_SECRET must be at least 32 characters long.")
+    lower = s.lower()
+    if any(marker in lower for marker in _DISALLOWED_JWT_MARKERS):
+        raise RuntimeError("JWT_SECRET contains a placeholder word; generate a random hex secret.")
+
+
+class LoginRateLimiter:
+    """Simple thread-safe sliding-window rate limiter for failed login attempts."""
+
+    def __init__(self, *, max_attempts: int = 5, window_seconds: float = 60.0) -> None:
+        self.max_attempts = max_attempts
+        self.window_seconds = window_seconds
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        q = self._failures[key]
+        cutoff = now - self.window_seconds
+        while q and q[0] < cutoff:
+            q.popleft()
+        return q
+
+    def check_allowed(self, key: str) -> None:
+        with self._lock:
+            q = self._prune(key, time.monotonic())
+            if len(q) >= self.max_attempts:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed login attempts. Please wait and try again.",
+                )
+
+    def record_failure(self, key: str) -> None:
+        with self._lock:
+            q = self._prune(key, time.monotonic())
+            q.append(time.monotonic())
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+
 def create_access_token(user: CurrentUser, *, secret: str, expire_minutes: int = 480) -> str:
-    if not secret or len(secret) < 16:
-        raise RuntimeError("JWT_SECRET must be set to a random string of at least 16 characters.")
+    validate_jwt_secret(secret)
     now = datetime.now(UTC)
     payload = {
         "sub": str(user.user_id),

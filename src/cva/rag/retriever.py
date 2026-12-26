@@ -70,14 +70,25 @@ def search_similar_reviews(
     parent_asin: str | None = None,
     complaint_type: str | None = None,
     as_of_month: date | None = None,
+    prompt_version: str | None = None,
+    tag_model: str | None = None,
     top_k: int = 8,
 ) -> list[ReviewEvidence]:
     """Semantic cosine-similarity search over pgvector review_embeddings."""
     q_vec = embedding_provider.embed_texts([query])[0]
     vec_lit = format_vector_literal(q_vec)
 
+    tag_join_parts = ["t.review_id = r.review_id"]
+    params: list[Any] = [vec_lit]
+    if prompt_version is not None:
+        tag_join_parts.append("t.prompt_version = %s")
+        params.append(prompt_version)
+    if tag_model is not None:
+        tag_join_parts.append("t.model = %s")
+        params.append(tag_model)
+
     clauses = ["e.model = %s"]
-    params: list[Any] = [vec_lit, embedding_provider.model]
+    params.append(embedding_provider.model)
 
     if parent_asin is not None:
         clauses.append("r.parent_asin = %s")
@@ -100,7 +111,7 @@ def search_similar_reviews(
         FROM review_embeddings e
         JOIN reviews r ON r.review_id = e.review_id
         LEFT JOIN review_tags t
-          ON t.review_id = r.review_id
+          ON {" AND ".join(tag_join_parts)}
         WHERE {" AND ".join(clauses)}
         ORDER BY e.embedding <=> %s::vector ASC
         LIMIT %s
@@ -194,6 +205,8 @@ def retrieve_evidence(
     embedding_provider: EmbeddingProvider,
     complaint_type: str | None = None,
     as_of_month: date | None = None,
+    prompt_version: str | None = None,
+    tag_model: str | None = None,
     top_k: int = 8,
 ) -> EvidenceBundle:
     """Gather cited pgvector reviews + strictly-separated FDA recall links."""
@@ -204,6 +217,8 @@ def retrieve_evidence(
         parent_asin=parent_asin,
         complaint_type=complaint_type,
         as_of_month=as_of_month,
+        prompt_version=prompt_version,
+        tag_model=tag_model,
         top_k=top_k,
     )
     matched, contextual = get_product_recalls(

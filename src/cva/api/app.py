@@ -9,11 +9,14 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, func, select
+from sqlalchemy import Numeric, desc, func, select
 from sqlalchemy.orm import Session
 
+from cva.agents.graph import build_investigation_graph
+from cva.agents.store import save_investigation
 from cva.auth import (
     CurrentUser,
+    LoginRateLimiter,
     create_access_token,
     get_current_user,
     require_approver,
@@ -45,8 +48,12 @@ from cva.models import (
     User,
     WeeklyBrief,
 )
+from cva.providers.base import ProviderError, RateLimitError
+from cva.providers.factory import get_embedding_provider, get_llm_provider
+from cva.rag.retriever import retrieve_evidence
 from cva.sa_db import get_db_session
 from cva.tagging.estimator import MODEL_PRICING_PER_1M
+from cva.tagging.pipeline import PROMPT_VERSION
 
 DATA_TIMEFRAME_NOTE = "Historical replay: data ends in September 2023 (not live monitoring)."
 
@@ -77,6 +84,7 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description=DATA_TIMEFRAME_NOTE,
     )
+    login_limiter = LoginRateLimiter(max_attempts=5, window_seconds=60.0)
 
     @app.middleware("http")
     async def structured_logging_middleware(request: Request, call_next):
@@ -104,15 +112,25 @@ def create_app() -> FastAPI:
         return {"status": "ok", "data_note": DATA_TIMEFRAME_NOTE}
 
     @app.post("/api/auth/login")
-    def login(payload: LoginRequest, db: Session = Depends(get_db_session)) -> dict[str, Any]:
+    def login(
+        request: Request,
+        payload: LoginRequest,
+        db: Session = Depends(get_db_session),
+    ) -> dict[str, Any]:
         settings = get_settings()
         email = payload.email.strip().lower()
+        client_host = request.client.host if request.client else "unknown"
+        rate_key = f"{client_host}:{email}"
+        login_limiter.check_allowed(rate_key)
+
         user = db.scalar(select(User).where(func.lower(User.email) == email))
         if user is None or not verify_password(payload.password, user.password_hash):
+            login_limiter.record_failure(rate_key)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email or password.",
             )
+        login_limiter.reset(rate_key)
         current = CurrentUser(
             user_id=user.user_id,
             email=user.email,
@@ -169,9 +187,7 @@ def create_app() -> FastAPI:
                 Review.review_month,
                 func.count(Review.review_id).label("total_reviews"),
                 func.count(Review.review_id).filter(Review.rating <= 2.0).label("low_rating_1_2"),
-                func.round(func.avg(Review.rating).cast(type_=Product.price.type), 2).label(
-                    "avg_rating"
-                ),
+                func.round(func.avg(Review.rating).cast(Numeric(4, 2)), 2).label("avg_rating"),
             )
             .group_by(Review.review_month)
             .order_by(desc(Review.review_month))
@@ -360,18 +376,31 @@ def create_app() -> FastAPI:
     def list_alerts(
         status_filter: str | None = Query(default=None, alias="status"),
         severity: str | None = None,
+        hide_cold_start: bool = False,
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
+        latest_inv_sub = (
+            select(
+                Investigation.alert_id,
+                func.max(Investigation.investigation_id).label("latest_investigation_id"),
+            )
+            .where(Investigation.alert_id.is_not(None))
+            .group_by(Investigation.alert_id)
+            .subquery()
+        )
         stmt = (
-            select(Alert, Product.title, Product.brand)
+            select(Alert, Product.title, Product.brand, latest_inv_sub.c.latest_investigation_id)
             .join(Product, Product.parent_asin == Alert.parent_asin)
+            .outerjoin(latest_inv_sub, latest_inv_sub.c.alert_id == Alert.alert_id)
             .order_by(desc(Alert.period_month), desc(Alert.created_at))
         )
         if status_filter:
             stmt = stmt.where(Alert.status == status_filter)
         if severity:
             stmt = stmt.where(Alert.alert_severity == severity)
+        if hide_cold_start:
+            stmt = stmt.where(Alert.relative_rise.is_not(None))
         rows = db.execute(stmt).all()
         return {
             "data_note": DATA_TIMEFRAME_NOTE,
@@ -389,11 +418,89 @@ def create_app() -> FastAPI:
                     "complaint_share": a.complaint_share,
                     "baseline_avg_count": a.baseline_avg_count,
                     "relative_rise": a.relative_rise,
+                    "is_cold_start": a.relative_rise is None,
                     "share_delta": a.share_delta,
                     "status": a.status,
+                    "latest_investigation_id": latest_inv_id,
                 }
-                for a, title, brand in rows
+                for a, title, brand, latest_inv_id in rows
             ],
+        }
+
+    @app.post("/api/alerts/{alert_id}/investigate", status_code=201)
+    def investigate_alert(
+        alert_id: int,
+        approver: CurrentUser = Depends(require_approver),
+        db: Session = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        """Run RAG (as_of_month=alert.period_month) + LangGraph investigation for a real alert."""
+        alert = db.get(Alert, alert_id)
+        if alert is None:
+            raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found.")
+        prod = db.get(Product, alert.parent_asin)
+        if prod is None:
+            raise HTTPException(status_code=404, detail=f"Product {alert.parent_asin} not found.")
+
+        settings = get_settings()
+        query = alert.complaint_type.replace("_", " ")
+        with get_conn(settings) as conn:
+            try:
+                emb = get_embedding_provider(settings)
+                bundle = retrieve_evidence(
+                    conn,
+                    parent_asin=alert.parent_asin,
+                    query=query,
+                    embedding_provider=emb,
+                    complaint_type=alert.complaint_type,
+                    as_of_month=alert.period_month,
+                    prompt_version=PROMPT_VERSION,
+                    tag_model=settings.llm_model,
+                    top_k=8,
+                )
+                llm = get_llm_provider(settings)
+                graph = build_investigation_graph(llm)
+                result = graph.invoke(
+                    {
+                        "product_title": prod.title,
+                        "product_brand": prod.brand,
+                        "complaint_type": alert.complaint_type,
+                        "period_month": alert.period_month.isoformat(),
+                        "bundle": bundle,
+                        "min_reviews": 2,
+                        "max_retries": 2,
+                        "max_steps": 6,
+                        "retries_used": 0,
+                        "steps_used": 0,
+                        "trace": [],
+                    }
+                )
+            except RateLimitError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="AI provider rate limit / daily quota reached. Retry later.",
+                ) from exc
+            except ProviderError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"AI provider error: {exc}",
+                ) from exc
+            inv_id = save_investigation(
+                conn,
+                parent_asin=alert.parent_asin,
+                complaint_type=alert.complaint_type,
+                period_month=alert.period_month,
+                state=result,
+                alert_id=alert.alert_id,
+            )
+
+        return {
+            "investigation_id": inv_id,
+            "alert_id": alert.alert_id,
+            "parent_asin": alert.parent_asin,
+            "outcome": result["writer_output"]["outcome"],
+            "reviews_retrieved": len(bundle.reviews),
+            "matched_recalls": len(bundle.matched_recalls),
+            "contextual_recalls": len(bundle.contextual_recalls),
         }
 
     @app.get("/api/investigations")
@@ -452,9 +559,15 @@ def create_app() -> FastAPI:
         )
         evidence_reviews: list[dict[str, Any]] = []
         if rev_ids:
+            settings = get_settings()
             rows = db.execute(
                 select(Review, ReviewTag)
-                .outerjoin(ReviewTag, ReviewTag.review_id == Review.review_id)
+                .outerjoin(
+                    ReviewTag,
+                    (ReviewTag.review_id == Review.review_id)
+                    & (ReviewTag.prompt_version == PROMPT_VERSION)
+                    & (ReviewTag.model == settings.llm_model),
+                )
                 .where(Review.review_id.in_(rev_ids))
             ).all()
             seen: set[int] = set()
@@ -522,7 +635,12 @@ def create_app() -> FastAPI:
         approver: CurrentUser = Depends(require_approver),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        inv = db.get(Investigation, investigation_id)
+        # Row-level lock prevents concurrent conflicting approvals/status overwrites
+        inv = db.scalar(
+            select(Investigation)
+            .where(Investigation.investigation_id == investigation_id)
+            .with_for_update()
+        )
         if inv is None:
             raise HTTPException(status_code=404, detail=f"Investigation {investigation_id} not found.")
 
@@ -536,8 +654,10 @@ def create_app() -> FastAPI:
         )
         db.add(approval)
         if inv.alert_id is not None:
-            alert = db.get(Alert, inv.alert_id)
-            if alert is not None:
+            alert = db.scalar(
+                select(Alert).where(Alert.alert_id == inv.alert_id).with_for_update()
+            )
+            if alert is not None and alert.status != "ticket_created":
                 alert.status = payload.decision
         db.commit()
         db.refresh(approval)

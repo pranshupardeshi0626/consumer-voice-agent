@@ -1,10 +1,14 @@
-"""Consumer Voice Control Tower — Streamlit + Plotly UI (calls FastAPI ONLY; zero DB access)."""
+"""Consumer Voice Control Tower — 100% native Streamlit + Plotly UI.
+
+Strict constraints enforced by automated tests:
+- Calls FastAPI ONLY (zero psycopg / sqlalchemy / DB imports).
+- Zero custom HTML, CSS, or JavaScript (pure native Streamlit widgets only).
+- Real Amazon Reviews 2023 data only (historical replay ending September 2023).
+"""
 
 from __future__ import annotations
 
-import html
 import os
-from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -18,7 +22,6 @@ ACCENT_TEAL = "#0F766E"
 ACCENT_TEAL_LIGHT = "#14B8A6"
 MUTED_SLATE = "#64748B"
 AMBER = "#D97706"
-CRIMSON = "#DC2626"
 
 STATUS_BADGES = {
     "open": "🔵 Open",
@@ -62,18 +65,7 @@ def human_complaint(value: str | None) -> str:
     return COMPLAINT_LABELS.get(value, value.replace("_", " ").title())
 
 
-def _safe(value: object) -> str:
-    return html.escape(str(value if value is not None else ""))
-
-
-def _load_css() -> None:
-    css_path = Path(__file__).with_name("styles.css")
-    if css_path.exists():
-        st.markdown(f"<style>{css_path.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
-
-
-def _style_chart(fig: go.Figure, *, height: int = 330, y_title: str = "") -> go.Figure:
-    """Apply clean, theme-agnostic B2B SaaS styling (readable in both light & dark mode)."""
+def _style_chart(fig: go.Figure, *, height: int = 320, y_title: str = "") -> go.Figure:
     fig.update_layout(
         height=height,
         margin={"l": 16, "r": 16, "t": 22, "b": 16},
@@ -82,61 +74,54 @@ def _style_chart(fig: go.Figure, *, height: int = 330, y_title: str = "") -> go.
         hovermode="x unified",
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
         xaxis={"showgrid": False, "zeroline": False},
-        yaxis={"showgrid": True, "gridcolor": "rgba(148,163,184,0.22)", "zeroline": False, "title": y_title},
+        yaxis={
+            "showgrid": True,
+            "gridcolor": "rgba(148,163,184,0.22)",
+            "zeroline": False,
+            "title": y_title,
+        },
         font={"size": 12},
     )
     return fig
 
 
-def _kpi_card(label: str, value: str, note: str) -> str:
-    return (
-        '<div class="cva-kpi">'
-        f'<div class="cva-kpi-label">{_safe(label)}</div>'
-        f'<div class="cva-kpi-value">{_safe(value)}</div>'
-        f'<div class="cva-kpi-note">{_safe(note)}</div>'
-        "</div>"
+def _render_banner() -> None:
+    st.info(
+        "🕒 **Historical replay:** Amazon Reviews 2023 dataset ends in September 2023 "
+        "(not live monitoring)."
     )
 
 
-def _render_kpi_row(cards: list[tuple[str, str, str]]) -> None:
-    """Render equal-width, equal-height KPI cards using a single responsive CSS Grid."""
-    inner = "".join(_kpi_card(label, value, note) for label, value, note in cards)
-    st.markdown(f'<div class="cva-kpi-grid">{inner}</div>', unsafe_allow_html=True)
-
-
-def _render_banner(
-    text: str = "Historical replay: Amazon Reviews 2023 dataset ends in September 2023 (not live monitoring).",
-) -> None:
-    st.markdown(
-        f'<div class="cva-banner"><span>🕒</span><span><strong>{_safe(text)}</strong></span></div>',
-        unsafe_allow_html=True,
-    )
+def _metric_card(col: st.delta_generator.DeltaGenerator, label: str, value: str, note: str) -> None:
+    with col, st.container(border=True):
+        st.metric(label, value)
+        st.caption(note)
 
 
 def _login_view() -> None:
-    _, center, _ = st.columns([1.15, 1.5, 1.15])
+    _, center, _ = st.columns([1, 1.5, 1])
     with center:
-        st.markdown(
-            '<div class="cva-hero">'
-            '<div class="cva-brand-title">Consumer Voice Control Tower</div>'
-            '<div class="cva-brand-sub">Grocery complaint detection, verified evidence, and human-approved ticketing.</div>'
-            '<span class="cva-pill">👀 Viewer: read-only</span>'
-            '<span class="cva-pill">✅ Approver: decide &amp; ticket</span>'
-            "</div>",
-            unsafe_allow_html=True,
-        )
-        _render_banner("Historical replay: data ends in September 2023 (not live monitoring).")
-
-        with st.form("login_form"):
-            email = st.text_input("Email", placeholder="approver@example.com")
-            password = st.text_input("Password", type="password", placeholder="Copy password from local .env")
-            submitted = st.form_submit_button("Sign in to Control Tower", type="primary", use_container_width=True)
-
+        st.title("Consumer Voice Control Tower")
+        st.caption("Grocery complaint detection, verified evidence, and human-approved ticketing.")
+        _render_banner()
+        with st.container(border=True):
+            st.markdown("👀 **Viewer:** read-only &nbsp;&nbsp;|&nbsp;&nbsp; ✅ **Approver:** investigate, decide & create tickets")
+            with st.form("login_form"):
+                email = st.text_input("Email", placeholder="approver@example.com")
+                password = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Copy password from local .env",
+                )
+                submitted = st.form_submit_button(
+                    "Sign in",
+                    type="primary",
+                    use_container_width=True,
+                )
         st.caption(
-            "Use the seeded demo accounts in your local `.env` (`viewer@example.com` or "
-            "`approver@example.com`). Do not enter real personal passwords."
+            "Use the seeded demo accounts in local `.env` (`viewer@example.com` or "
+            "`approver@example.com`). Do not enter personal passwords."
         )
-
         if submitted:
             client = ControlTowerClient(API_BASE_URL)
             try:
@@ -152,45 +137,23 @@ def _login_view() -> None:
             st.rerun()
 
 
-def _page_overview(client: ControlTowerClient) -> None:
+def _page_overview(client: ControlTowerClient, user: dict) -> None:
     st.title("Overview")
-    st.markdown(
-        '<div class="cva-section-caption">Executive snapshot across the 30 monitored grocery products (real Amazon Reviews 2023 data).</div>',
-        unsafe_allow_html=True,
-    )
+    st.caption("Snapshot across 30 monitored grocery products from real Amazon Reviews 2023 data.")
     data = client.get_overview()
     k = data["kpis"]
 
+    c1, c2, c3, c4 = st.columns(4)
+    _metric_card(c1, "Open Alerts", f"{k['open_alerts']:,}", "Waiting for review")
+    _metric_card(c2, "Products Monitored", f"{k['products_monitored']}", f"{k['products_with_upc']} with UPC")
+    _metric_card(c3, "LLM-Tagged Reviews", f"{k['tagged_reviews']:,}", f"of {k['total_reviews']:,} total")
     qv = f"{k['quote_verified_pct']:.1f}%" if k["quote_verified_pct"] is not None else "n/a"
-    _render_kpi_row(
-        [
-            ("Open Alerts", f"{k['open_alerts']:,}", "Waiting for human review"),
-            (
-                "Products Monitored",
-                f"{k['products_monitored']}",
-                f"{k['products_with_upc']} of {k['products_monitored']} with UPC",
-            ),
-            (
-                "LLM-Tagged Reviews",
-                f"{k['tagged_reviews']:,}",
-                f"of {k['total_reviews']:,} ingested reviews",
-            ),
-            (
-                "Verified Quotes",
-                qv,
-                f"{k['complaint_tags']:,} complaints checked",
-            ),
-        ]
-    )
+    _metric_card(c4, "Verified Quotes", qv, f"{k['complaint_tags']:,} checked")
 
-    st.write("")
     left, right = st.columns([1.25, 1.0])
     with left:
         st.subheader("Monthly Review & Low-Rating Trend")
-        st.markdown(
-            '<div class="cva-section-caption">Notice how total review volume tapers off after March 2023 as the dataset ends.</div>',
-            unsafe_allow_html=True,
-        )
+        st.caption("Volume tapers off after March 2023 as the dataset collection window ends.")
         trend = data["monthly_trend"]
         if not trend:
             st.info("No monthly review data available yet.")
@@ -221,13 +184,10 @@ def _page_overview(client: ControlTowerClient) -> None:
 
     with right:
         st.subheader("Top Complaint Types")
-        st.markdown(
-            '<div class="cva-section-caption">Counts from verified LLM tagging (Jan–Sep 2023, 1–3★ reviews).</div>',
-            unsafe_allow_html=True,
-        )
+        st.caption("Counts from verified LLM tagging (Jan–Sep 2023, 1–3★).")
         top_types = data["top_complaint_types"]
         if not top_types:
-            st.info("No complaint tags yet. Run Phase 2 tagging to populate this chart.")
+            st.info("No complaint tags yet.")
         else:
             df_t = pd.DataFrame(top_types)
             df_t["label"] = df_t["complaint_type"].map(human_complaint)
@@ -242,22 +202,27 @@ def _page_overview(client: ControlTowerClient) -> None:
             )
             fig_t.update_traces(textposition="outside", cliponaxis=False)
             _style_chart(fig_t, height=320)
-            fig_t.update_layout(showlegend=False, hovermode="y unified", yaxis={"title": ""}, xaxis={"title": "Tagged reviews"})
+            fig_t.update_layout(
+                showlegend=False,
+                hovermode="y unified",
+                yaxis={"title": ""},
+                xaxis={"title": "Tagged reviews"},
+            )
             st.plotly_chart(fig_t, use_container_width=True)
 
     st.subheader("Active Alerts Queue")
-    st.markdown(
-        '<div class="cva-section-caption">Raised deterministically when count ≥ 5, rise ≥ 50%, and complaint share rises ≥ 5 percentage points vs. the prior 3 calendar months.</div>',
-        unsafe_allow_html=True,
+    f1, f2, f3, f4 = st.columns([1, 1, 1.3, 1.4])
+    sev_choice = f1.selectbox("Severity", ["All", "critical", "high", "warning"])
+    stat_choice = f2.selectbox(
+        "Status", ["All", "open", "approved", "rejected", "needs_evidence", "ticket_created"]
     )
-    f1, f2, f3 = st.columns([1, 1, 2])
-    sev_choice = f1.selectbox("Filter severity", ["All", "critical", "high", "warning"])
-    stat_choice = f2.selectbox("Filter status", ["All", "open", "approved", "rejected", "needs_evidence", "ticket_created"])
-    search_q = f3.text_input("Search brand, product, or ASIN", placeholder="e.g. Twinings, SweetLeaf, Slim Jim")
+    hide_cold = f3.checkbox("Hide cold-start (2023-01)", value=False)
+    search_q = f4.text_input("Search brand / ASIN", placeholder="e.g. Twinings")
 
     alerts = client.list_alerts(
         status=None if stat_choice == "All" else stat_choice,
         severity=None if sev_choice == "All" else sev_choice,
+        hide_cold_start=hide_cold,
     )["items"]
     if search_q.strip():
         q_low = search_q.strip().lower()
@@ -272,37 +237,55 @@ def _page_overview(client: ControlTowerClient) -> None:
 
     if not alerts:
         st.info("No alerts match your current filters.")
-    else:
-        rows = []
-        for a in alerts:
-            rise_str = "New (0 base)" if a["relative_rise"] is None else f"+{a['relative_rise'] * 100:.0f}%"
-            rows.append(
-                {
-                    "Month": a["period_month"][:7],
-                    "Severity": badge(a["alert_severity"]),
-                    "Brand": a["brand"] or "—",
-                    "Product": (a["product_title"] or "")[:48],
-                    "Complaint": human_complaint(a["complaint_type"]),
-                    "Count / Total": f"{a['complaint_count']} / {a['total_reviews']}",
-                    "Share": f"{a['complaint_share'] * 100:.1f}%",
-                    "3m Baseline": f"{a['baseline_avg_count']:.2f}",
-                    "Change": rise_str,
-                    "Status": badge(a["status"]),
-                }
-            )
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        st.caption(
-            "Tip: `2023-01` alerts show `New (0 base)` because tagging begins in January 2023 "
-            "(cold-start baseline). `2023-02` and `2023-03` alerts reflect true multi-month rises."
-        )
+        return
+
+    rows = [
+        {
+            "Alert #": a["alert_id"],
+            "Month": a["period_month"][:7],
+            "Severity": badge(a["alert_severity"]),
+            "Brand": a["brand"] or "—",
+            "Complaint": human_complaint(a["complaint_type"]),
+            "Count / Total": f"{a['complaint_count']} / {a['total_reviews']}",
+            "Share": f"{a['complaint_share'] * 100:.1f}%",
+            "3m Base": f"{a['baseline_avg_count']:.2f}",
+            "Rise": "Cold-start (0 base)" if a["is_cold_start"] else f"+{a['relative_rise'] * 100:.0f}%",
+            "Investigation": f"#{a['latest_investigation_id']}" if a.get("latest_investigation_id") else "None",
+            "Status": badge(a["status"]),
+        }
+        for a in alerts
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    # Direct Alert -> Investigation action (approver only; enforced server-side)
+    with st.container(border=True):
+        is_approver = user.get("role") == "approver"
+        alert_opts = {
+            f"Alert #{a['alert_id']} · {a['period_month'][:7]} · {a['brand'] or a['parent_asin']} · "
+            f"{human_complaint(a['complaint_type'])} ({badge(a['alert_severity'])})": a["alert_id"]
+            for a in alerts
+        }
+        chosen_alert_id = alert_opts[st.selectbox("Launch AI investigation for alert", list(alert_opts.keys()))]
+        if not is_approver:
+            st.caption("Read-only `viewer` role — running an investigation requires `approver` (403 server-side).")
+        if st.button("Investigate Selected Alert", type="primary", disabled=not is_approver):
+            with st.spinner("Retrieving pgvector evidence + FDA records and running Investigator → Checker → Writer..."):
+                try:
+                    res = client.investigate_alert(chosen_alert_id)
+                except APIError as exc:
+                    st.error(f"Investigation failed ({exc.status_code}): {exc.detail}")
+                else:
+                    st.success(
+                        f"Created Investigation #{res['investigation_id']} ({badge(res['outcome'])}) — "
+                        f"retrieved {res['reviews_retrieved']} reviews, {res['matched_recalls']} matched FDA, "
+                        f"{res['contextual_recalls']} contextual-only FDA. Open **Alert Investigation** in the sidebar to review."
+                    )
+                    st.session_state["selected_investigation_id"] = res["investigation_id"]
 
 
 def _page_products(client: ControlTowerClient) -> None:
     st.title("Products")
-    st.markdown(
-        '<div class="cva-section-caption">Inspect one product’s monthly history, complaint mix, openFDA recall links, and compare it against another SKU.</div>',
-        unsafe_allow_html=True,
-    )
+    st.caption("Monthly review history, complaint mix, openFDA recall links, and side-by-side comparison.")
     items = client.list_products()["items"]
     if not items:
         st.info("No products ingested yet.")
@@ -312,37 +295,29 @@ def _page_products(client: ControlTowerClient) -> None:
         f"{p['brand'] or '—'} — {p['title'][:58]} ({p['parent_asin']})": p["parent_asin"]
         for p in items
     }
-    asin = options[st.selectbox("Select product to inspect", list(options.keys()))]
+    asin = options[st.selectbox("Select product", list(options.keys()))]
     detail = client.get_product(asin)
     prod = detail["product"]
     recalls = detail["recalls"]
     matched_n = sum(1 for r in recalls if r["applies_to_product"])
     contextual_n = len(recalls) - matched_n
 
-    st.markdown(
-        '<div class="cva-hero">'
-        f'<div class="cva-brand-title">{_safe(prod["title"])}</div>'
-        f'<div class="cva-brand-sub">{_safe(prod["brand"] or "Unknown brand")} · '
-        f'<span class="cva-source-id">{_safe(prod["parent_asin"])}</span></div>'
-        f'<span class="cva-pill">UPC: {_safe(prod["upc"] or "Not listed")}</span>'
-        f'<span class="cva-pill">FDA Verified Matches: {matched_n}</span>'
-        f'<span class="cva-pill">FDA Contextual Only: {contextual_n}</span>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
+    with st.container(border=True):
+        st.subheader(prod["title"])
+        st.caption(
+            f"Brand: {prod['brand'] or 'Unknown'}  |  ASIN: `{prod['parent_asin']}`  |  "
+            f"UPC: `{prod['upc'] or 'Not listed'}`  |  "
+            f"FDA Matched: **{matched_n}**  |  FDA Contextual Only: **{contextual_n}**"
+        )
 
+    c1, c2, c3, c4 = st.columns(4)
+    _metric_card(c1, "Ingested Reviews", f"{prod['selected_reviews']:,}", "All history")
+    _metric_card(c2, "Active Months", f"{prod['active_months']}", "Months w/ reviews")
     avg_s = f"{prod['average_rating']:.2f} ★" if prod["average_rating"] is not None else "n/a"
+    _metric_card(c3, "Catalog Rating", avg_s, "Amazon metadata")
     price_s = f"${prod['price']:.2f}" if prod["price"] is not None else "n/a"
-    _render_kpi_row(
-        [
-            ("Ingested Reviews", f"{prod['selected_reviews']:,}", "Across all history"),
-            ("Active Months", f"{prod['active_months']}", "Months with ≥1 review"),
-            ("Catalog Rating", avg_s, "From Amazon metadata"),
-            ("Listed Price", price_s, "Null on 63% of catalog"),
-        ]
-    )
+    _metric_card(c4, "Listed Price", price_s, "May be null")
 
-    st.write("")
     left, right = st.columns([1.25, 1.0])
     with left:
         st.subheader("Monthly Volume (Last 36 Active Months)")
@@ -350,7 +325,12 @@ def _page_products(client: ControlTowerClient) -> None:
         if trend:
             df = pd.DataFrame(trend)
             fig = go.Figure()
-            fig.add_bar(x=df["month"], y=df["total_reviews"], name="Total reviews", marker_color="rgba(100,116,139,0.45)")
+            fig.add_bar(
+                x=df["month"],
+                y=df["total_reviews"],
+                name="Total reviews",
+                marker_color="rgba(100,116,139,0.45)",
+            )
             fig.add_bar(x=df["month"], y=df["low_rating_1_2"], name="1–2★ reviews", marker_color=ACCENT_TEAL)
             fig.update_layout(barmode="overlay")
             _style_chart(fig, height=310, y_title="Reviews")
@@ -381,42 +361,26 @@ def _page_products(client: ControlTowerClient) -> None:
             st.info("No LLM complaint tags yet for this product.")
 
     st.subheader("openFDA Food Enforcement Records")
-    st.markdown(
-        '<div class="cva-section-caption">We never claim a recall applies to a product unless UPC or strong brand + product tokens match.</div>',
-        unsafe_allow_html=True,
-    )
+    st.caption("Never linked as applying unless UPC or strong brand + distinctive product tokens match.")
     if not recalls:
-        st.info("No openFDA enforcement records linked to this product.")
+        st.info("No openFDA enforcement records returned for this brand.")
     else:
         for rec in recalls:
-            if rec["applies_to_product"]:
-                icon_txt, cls = "✅ VERIFIED MATCH — applies to this product", "cva-card cva-card-crit"
-            else:
-                icon_txt, cls = "ℹ️ Contextual only — does NOT apply to this product", "cva-card"
-            st.markdown(
-                f'<div class="{cls}">'
-                f'<strong>{icon_txt}</strong> &nbsp; '
-                f'<span class="cva-source-id">{_safe(rec["source_id"])}</span> &nbsp; '
-                f'<span class="cva-pill">{_safe(rec["classification"] or "Unclassified")}</span>'
-                f'<span class="cva-pill">{_safe(rec["recall_initiation_date"] or "—")}</span>'
-                f'<div style="font-size:0.86rem;margin-top:0.45rem;"><strong>Why:</strong> {_safe(rec["match_reason"])}</div>'
-                f'<div style="font-size:0.82rem;color:#64748B;margin-top:0.25rem;">{_safe((rec["product_description"] or "")[:220])}</div>'
-                "</div>",
-                unsafe_allow_html=True,
-            )
+            with st.container(border=True):
+                if rec["applies_to_product"]:
+                    st.error(f"✅ **VERIFIED MATCH — applies** | `{rec['source_id']}` | {rec['classification'] or '—'} | {rec['recall_initiation_date'] or '—'}")
+                else:
+                    st.markdown(f"ℹ️ **Contextual only — does NOT apply** | `{rec['source_id']}` | {rec['classification'] or '—'} | {rec['recall_initiation_date'] or '—'}")
+                st.caption(f"Why: {rec['match_reason']}")
+                st.caption((rec["product_description"] or "")[:240])
 
-    st.subheader("Side-by-Side Product Comparison")
-    other_label = st.selectbox(
-        "Compare with",
-        list(options.keys()),
-        index=min(1, len(options) - 1),
-    )
+    st.subheader("Side-by-Side Comparison")
+    other_label = st.selectbox("Compare with", list(options.keys()), index=min(1, len(options) - 1))
     other_asin = options[other_label]
     if other_asin == asin:
         st.caption("Pick a different second product to compare.")
     else:
         comp = client.compare_products([asin, other_asin])["items"]
-        comp_df = pd.DataFrame(comp)
         display_df = pd.DataFrame(
             {
                 "Product": [f"{c['brand'] or '—'} ({c['parent_asin']})" for c in comp],
@@ -424,77 +388,61 @@ def _page_products(client: ControlTowerClient) -> None:
                 "Active Months": [c["active_months"] for c in comp],
                 "Avg Rating": [c["average_rating"] for c in comp],
                 "Tagged Complaints": [c["tagged_complaints"] for c in comp],
-                "Verified FDA Recalls": [c["matched_fda_recalls"] for c in comp],
-                "Contextual FDA Recalls": [c["contextual_fda_recalls"] for c in comp],
+                "Verified FDA": [c["matched_fda_recalls"] for c in comp],
+                "Contextual FDA": [c["contextual_fda_recalls"] for c in comp],
             }
         )
         st.dataframe(display_df, use_container_width=True, hide_index=True)
 
         fig_c = go.Figure()
-        fig_c.add_bar(
-            name="Tagged complaints",
-            x=display_df["Product"],
-            y=display_df["Tagged Complaints"],
-            marker_color=ACCENT_TEAL,
-        )
-        fig_c.add_bar(
-            name="Contextual FDA recalls",
-            x=display_df["Product"],
-            y=display_df["Contextual FDA Recalls"],
-            marker_color=MUTED_SLATE,
-        )
+        fig_c.add_bar(name="Tagged complaints", x=display_df["Product"], y=display_df["Tagged Complaints"], marker_color=ACCENT_TEAL)
+        fig_c.add_bar(name="Contextual FDA recalls", x=display_df["Product"], y=display_df["Contextual FDA"], marker_color=MUTED_SLATE)
         _style_chart(fig_c, height=260, y_title="Count")
         st.plotly_chart(fig_c, use_container_width=True)
-        _ = comp_df
 
 
 def _page_investigations(client: ControlTowerClient, user: dict) -> None:
     st.title("Alert Investigation")
-    st.markdown(
-        '<div class="cva-section-caption">Review the multi-agent finding, cited verbatim quotes, Checker audit, and record your human decision.</div>',
-        unsafe_allow_html=True,
-    )
+    st.caption("Review the multi-agent finding, verbatim evidence quotes, Checker audit, and record your human decision.")
     invs = client.list_investigations()["items"]
     if not invs:
-        st.info("No investigations yet. Run `scripts/run_investigation.py` on a real alert to generate one.")
+        st.info("No investigations yet. Launch one from **Overview → Active Alerts Queue**.")
         return
 
     inv_options = {
-        f"#{i['investigation_id']} · {i['brand'] or i['parent_asin']} · {human_complaint(i['complaint_type'])} · {badge(i['status'])}": i[
-            "investigation_id"
-        ]
+        f"#{i['investigation_id']} · {i['brand'] or i['parent_asin']} · "
+        f"{human_complaint(i['complaint_type'])} · {badge(i['status'])}": i["investigation_id"]
         for i in invs
     }
-    chosen_id = inv_options[st.selectbox("Select investigation", list(inv_options.keys()))]
+    labels = list(inv_options.keys())
+    default_idx = 0
+    preferred_id = st.session_state.get("selected_investigation_id")
+    if preferred_id is not None:
+        for idx, lbl in enumerate(labels):
+            if inv_options[lbl] == preferred_id:
+                default_idx = idx
+                break
+
+    chosen_id = inv_options[st.selectbox("Select investigation", labels, index=default_idx)]
     data = client.get_investigation(chosen_id)
     inv = data["investigation"]
     rec = inv["recommendation"] or {}
     chk = inv["checker"] or {}
     findings = inv["findings"] or {}
 
-    main_col, side_col = st.columns([2.05, 1.0])
+    main_col, side_col = st.columns([2.0, 1.0])
     with main_col:
-        headline_txt = rec.get("headline") or f"Investigation #{inv['investigation_id']}"
-        st.markdown(
-            '<div class="cva-hero">'
-            f'<div class="cva-brand-title">{_safe(headline_txt)}</div>'
-            f'<div class="cva-brand-sub">{_safe(inv["product_title"])} · '
-            f'<span class="cva-source-id">{_safe(inv["parent_asin"])}</span></div>'
-            f'<span class="cva-pill">{_safe(badge(rec.get("outcome")))}</span>'
-            f'<span class="cva-pill">Urgency: {_safe(badge(rec.get("urgency")))}</span>'
-            f'<span class="cva-pill">Owner: {_safe(rec.get("owner_team") or "—")}</span>'
-            "</div>",
-            unsafe_allow_html=True,
-        )
-
-        st.markdown(
-            '<div class="cva-card cva-card-accent">'
-            "<strong>Recommended Action</strong>"
-            f'<div style="margin-top:0.35rem;font-size:0.95rem;">{_safe(rec.get("recommended_action") or "—")}</div>'
-            f'<div style="margin-top:0.45rem;font-size:0.84rem;color:#64748B;">{_safe(rec.get("rationale") or "")}</div>'
-            "</div>",
-            unsafe_allow_html=True,
-        )
+        with st.container(border=True):
+            st.subheader(rec.get("headline") or f"Investigation #{inv['investigation_id']}")
+            st.caption(
+                f"{inv['product_title']} (`{inv['parent_asin']}`)  |  "
+                f"Outcome: **{badge(rec.get('outcome'))}**  |  "
+                f"Urgency: **{badge(rec.get('urgency'))}**  |  "
+                f"Owner: **{rec.get('owner_team') or '—'}**"
+            )
+            st.info(f"**Recommended Action:** {rec.get('recommended_action') or '—'}")
+            if rec.get("rationale"):
+                st.caption(f"Rationale: {rec['rationale']}")
 
         if findings.get("recall_assessment"):
             st.info(f"**openFDA Recall Check:** {findings['recall_assessment']}")
@@ -508,18 +456,13 @@ def _page_investigations(client: ControlTowerClient, user: dict) -> None:
             st.info("No cited review records attached.")
         else:
             for r in ev:
-                v_label = "✅ Verified verbatim" if r["quote_verified"] else "⚠️ Quote unverified"
-                card_cls = "cva-card cva-card-accent" if r["quote_verified"] else "cva-card cva-card-warn"
-                quote_txt = r["exact_quote"] or r["text"][:220]
-                st.markdown(
-                    f'<div class="{card_cls}">'
-                    f'<span class="cva-source-id">{_safe(r["source_id"])}</span> &nbsp; '
-                    f'<strong>{r["rating"]:.0f}★</strong> · {_safe(r["review_month"])} · '
-                    f'{_safe(human_complaint(r["complaint_type"]))} · {v_label}'
-                    f'<div class="cva-quote">“{_safe(quote_txt)}”</div>'
-                    "</div>",
-                    unsafe_allow_html=True,
-                )
+                with st.container(border=True):
+                    v_label = "✅ Verified verbatim" if r["quote_verified"] else "⚠️ Quote unverified"
+                    st.markdown(
+                        f"`{r['source_id']}` · **{r['rating']:.0f}★** · {r['review_month']} · "
+                        f"{human_complaint(r['complaint_type'])} · {v_label}"
+                    )
+                    st.markdown(f"> {r['exact_quote'] or r['text'][:220]}")
 
         st.subheader("Checker Audit & Objections")
         issues = chk.get("issues") or []
@@ -528,16 +471,13 @@ def _page_investigations(client: ControlTowerClient, user: dict) -> None:
             for iss in issues:
                 st.write(f"• {iss}")
         else:
-            st.success(f"Verdict: **{badge(chk.get('verdict'))}** — Every cited source ID and recall claim passed code + LLM checks.")
+            st.success(f"Verdict: **{badge(chk.get('verdict'))}** — All cited IDs and recall claims passed checks.")
 
     with side_col:
         st.subheader("Human Decision Gate")
         is_approver = user.get("role") == "approver"
         if not is_approver:
-            st.warning(
-                "You are signed in as **`viewer`** (read-only). Only an **`approver`** can submit decisions "
-                "or create tickets — enforced server-side by FastAPI (`403`)."
-            )
+            st.warning("Read-only `viewer` role. Decisions require `approver` (enforced server-side with `403`).")
 
         with st.form(f"decision_form_{chosen_id}"):
             decision = st.radio(
@@ -548,11 +488,11 @@ def _page_investigations(client: ControlTowerClient, user: dict) -> None:
             )
             comment = st.text_area(
                 "Reviewer comment (optional)",
-                placeholder="Why are you approving, rejecting, or requesting more evidence?",
+                placeholder="Reason for approving, rejecting, or requesting more evidence",
                 disabled=not is_approver,
             )
             create_tkt = st.checkbox(
-                "Create gated ticket immediately if approved",
+                "Create gated ticket if approved",
                 value=True,
                 disabled=not is_approver,
             )
@@ -581,43 +521,33 @@ def _page_investigations(client: ControlTowerClient, user: dict) -> None:
 
         st.subheader("Agent Step Timeline")
         for step in inv.get("trace") or []:
-            node = str(step.get("node", "")).title()
-            in_tok = step.get("input_tokens", 0)
-            out_tok = step.get("output_tokens", 0)
-            extra = ""
-            if "verdict" in step:
-                extra = f" · Verdict: {badge(step['verdict'])}"
-            elif "outcome" in step:
-                extra = f" · {badge(step['outcome'])}"
-            st.markdown(
-                f'<div class="cva-step"><strong>Step {step.get("step")}: {_safe(node)}</strong>{_safe(extra)}'
-                f'<div style="color:#64748B;font-size:0.78rem;">Tokens: {in_tok:,} in / {out_tok:,} out</div></div>',
-                unsafe_allow_html=True,
-            )
+            with st.container(border=True):
+                node = str(step.get("node", "")).title()
+                extra = ""
+                if "verdict" in step:
+                    extra = f" · {badge(step['verdict'])}"
+                elif "outcome" in step:
+                    extra = f" · {badge(step['outcome'])}"
+                st.markdown(f"**Step {step.get('step')}: {node}**{extra}")
+                st.caption(f"Tokens: {step.get('input_tokens', 0):,} in / {step.get('output_tokens', 0):,} out")
 
         if data.get("approvals"):
             st.subheader("Decision Log")
             for a in data["approvals"]:
-                st.caption(
-                    f"{badge(a['decision'])} by `{a['decided_by']}` on {a['decided_at'][:16].replace('T', ' ')}"
-                    + (f" — “{a['comment']}”" if a.get("comment") else "")
-                )
+                msg = f"{badge(a['decision'])} by `{a['decided_by']}` on {a['decided_at'][:16].replace('T', ' ')}"
+                if a.get("comment"):
+                    msg += f" — “{a['comment']}”"
+                st.caption(msg)
 
 
 def _page_tickets(client: ControlTowerClient) -> None:
     st.title("Tickets & Decision History")
-    st.markdown(
-        '<div class="cva-section-caption">Every ticket is linked 1-to-1 to a human approval record. Agents can never create approvals.</div>',
-        unsafe_allow_html=True,
-    )
+    st.caption("Every ticket links 1-to-1 to a verified latest human approval record.")
     tab1, tab2 = st.tabs(["🎫 Tickets", "🗂 Decision History"])
     with tab1:
         tickets = client.list_tickets()["items"]
         if not tickets:
-            st.info(
-                "No tickets yet. Open **Alert Investigation** as an `approver` and approve an investigation "
-                "to create the first gated ticket."
-            )
+            st.info("No tickets yet. Approve an investigation as `approver` to create one.")
         else:
             rows = [
                 {
@@ -654,10 +584,7 @@ def _page_tickets(client: ControlTowerClient) -> None:
 
 def _page_briefs(client: ControlTowerClient) -> None:
     st.title("Weekly Brief")
-    st.markdown(
-        '<div class="cva-section-caption">Deterministic weekly digests generated by the APScheduler historical replay (Jan–Sep 2023).</div>',
-        unsafe_allow_html=True,
-    )
+    st.caption("Deterministic weekly digests from the APScheduler historical replay (Jan–Sep 2023).")
     briefs = client.list_briefs()["items"]
     if not briefs:
         st.info("No weekly briefs generated yet.")
@@ -679,32 +606,25 @@ def _page_briefs(client: ControlTowerClient) -> None:
 
 def _page_quality(client: ControlTowerClient) -> None:
     st.title("Quality & Operations")
-    st.markdown(
-        '<div class="cva-section-caption">Real measured tagging accuracy, quote grounding, token usage, estimated cost, and pipeline runs.</div>',
-        unsafe_allow_html=True,
-    )
+    st.caption("Real measured quote grounding, eval status, LLM token usage, and pipeline runs.")
     q = client.get_quality()
     t = q["tagging"]
     ev = q["eval_csv"]
     total_cost = sum(float(u["est_paid_cost_usd"]) for u in q["llm_usage"])
 
+    c1, c2, c3, c4 = st.columns(4)
+    _metric_card(c1, "Total LLM Tags", f"{t['total_tags']:,}", f"{t['complaint_tags']:,} complaints")
     qv = f"{t['quote_verified_pct']:.1f}%" if t["quote_verified_pct"] is not None else "n/a"
-    _render_kpi_row(
-        [
-            ("Total LLM Tags", f"{t['total_tags']:,}", f"{t['complaint_tags']:,} complaints"),
-            ("Quote Verified Rate", qv, f"{t['rejected_quotes']} altered rejected"),
-            ("Human Eval CSV", f"{ev['labeled']} / {ev['total']}", "Hand-labeled ground truth"),
-            ("Est. Paid Cost", f"${total_cost:.2f}", "Free tier actual = $0.00"),
-        ]
-    )
+    _metric_card(c2, "Quote Verified Rate", qv, f"{t['rejected_quotes']} rejected")
+    _metric_card(c3, "Human Eval CSV", f"{ev['labeled']} / {ev['total']}", "Hand-labeled")
+    _metric_card(c4, "Est. Paid Cost", f"${total_cost:.2f}", "Free tier = $0.00")
 
     if ev["labeled"] == 0:
         st.info(
-            "**Precision & Recall pending human labels:** Fill in `data/eval/labeling_sample.csv` and run "
-            "`scripts/score_eval.py` — no fake metrics are ever shown here."
+            "Precision & recall are pending human labels. Run `python scripts/label_cli.py` to label "
+            "`data/eval/labeling_sample.csv`, then `scripts/score_eval.py` compares LLM vs. keyword baseline."
         )
 
-    st.write("")
     left, right = st.columns([1, 1.3])
     with left:
         st.subheader("Quote Grounding Audit")
@@ -773,8 +693,6 @@ def _page_quality(client: ControlTowerClient) -> None:
             for j in q["job_runs"]
         ]
         st.dataframe(pd.DataFrame(job_rows), use_container_width=True, hide_index=True)
-    else:
-        st.caption("No scheduled replay jobs run yet.")
 
 
 def main() -> None:
@@ -784,7 +702,6 @@ def main() -> None:
         layout="wide",
         initial_sidebar_state="expanded",
     )
-    _load_css()
 
     if "token" not in st.session_state:
         _login_view()
@@ -794,11 +711,8 @@ def main() -> None:
     client = ControlTowerClient(API_BASE_URL, token=st.session_state["token"])
 
     with st.sidebar:
-        st.markdown(
-            '<div class="cva-brand-title">Consumer Voice</div>'
-            '<div class="cva-brand-sub">Control Tower · Grocery QA</div>',
-            unsafe_allow_html=True,
-        )
+        st.title("Control Tower")
+        st.caption("Grocery QA · Historical Replay")
         page = st.radio(
             "Navigate",
             [
@@ -813,8 +727,8 @@ def main() -> None:
         )
         st.divider()
         role_icon = "✅" if user["role"] == "approver" else "👀"
-        st.markdown(f"**{_safe(user['display_name'])}**  \n{role_icon} Role: `{user['role']}`")
-        st.caption("Historical replay · Data ends Sep 2023")
+        st.markdown(f"**{user['display_name']}**  \n{role_icon} Role: `{user['role']}`")
+        st.caption("Data ends Sep 2023")
         if st.button("Sign out", use_container_width=True):
             st.session_state.clear()
             st.rerun()
@@ -823,7 +737,7 @@ def main() -> None:
 
     try:
         if page == "Overview":
-            _page_overview(client)
+            _page_overview(client, user)
         elif page == "Products":
             _page_products(client)
         elif page == "Alert Investigation":

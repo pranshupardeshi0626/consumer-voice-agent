@@ -9,6 +9,7 @@ Tools:
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 import psycopg
@@ -16,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from cva.providers.base import EmbeddingProvider
 from cva.rag.retriever import search_similar_reviews
+from cva.tagging.pipeline import PROMPT_VERSION
 
 _DISALLOWED_APPROVERS = {"", "agent", "llm", "system", "bot", "auto", "mcp", "ai", "writer", "checker"}
 _VALID_PRIORITIES = {"low", "medium", "high", "critical"}
@@ -32,9 +34,10 @@ def search_reviews_tool(
     embedding_provider: EmbeddingProvider,
     parent_asin: str | None = None,
     complaint_type: str | None = None,
+    as_of_month: date | None = None,
     top_k: int = 5,
 ) -> list[dict[str, Any]]:
-    """Return top matching reviews with stable REV:<id> citations."""
+    """Return top matching reviews with stable REV:<id> citations (respecting as_of_month)."""
     safe_k = max(1, min(int(top_k), 25))
     hits = search_similar_reviews(
         conn,
@@ -42,6 +45,8 @@ def search_reviews_tool(
         embedding_provider=embedding_provider,
         parent_asin=parent_asin,
         complaint_type=complaint_type,
+        as_of_month=as_of_month,
+        prompt_version=PROMPT_VERSION,
         top_k=safe_k,
     )
     return [h.model_dump(mode="json") for h in hits]
@@ -123,13 +128,24 @@ def compare_products_tool(
     *,
     parent_asins: list[str],
     complaint_type: str | None = None,
+    prompt_version: str | None = PROMPT_VERSION,
+    model: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Compare review stats, complaint tags, and verified FDA recalls across products."""
+    """Compare review stats, complaint tags (scoped by prompt/model), and verified FDA recalls."""
     cleaned = [a.strip() for a in parent_asins if a and a.strip()][:10]
     if not cleaned:
         return []
 
-    type_filter = "AND rt.complaint_type = %s" if complaint_type else "AND rt.complaint_type <> 'no_complaint'"
+    clauses = ["r.parent_asin = %s"]
+    if complaint_type:
+        clauses.append("rt.complaint_type = %s")
+    else:
+        clauses.append("rt.complaint_type <> 'no_complaint'")
+    if prompt_version:
+        clauses.append("rt.prompt_version = %s")
+    if model:
+        clauses.append("rt.model = %s")
+
     results: list[dict[str, Any]] = []
 
     with conn.cursor() as cur:
@@ -147,13 +163,16 @@ def compare_products_tool(
             params_tag: list[Any] = [asin]
             if complaint_type:
                 params_tag.append(complaint_type)
+            if prompt_version:
+                params_tag.append(prompt_version)
+            if model:
+                params_tag.append(model)
             cur.execute(
                 f"""
                 SELECT COUNT(*) AS tagged_complaints
                 FROM review_tags rt
                 JOIN reviews r ON r.review_id = rt.review_id
-                WHERE r.parent_asin = %s
-                  {type_filter}
+                WHERE {" AND ".join(clauses)}
                 """,
                 params_tag,
             )
@@ -255,6 +274,44 @@ def create_ticket_gated(
                 f"create_ticket blocked: decided_by={approval['decided_by']!r} is not a valid human reviewer."
             )
 
+        # Concurrency/state guard: verify this approval is still the LATEST decision
+        cur.execute(
+            """
+            SELECT approval_id, decision
+            FROM approvals
+            WHERE investigation_id = %s
+            ORDER BY approval_id DESC
+            LIMIT 1
+            """,
+            (approval["investigation_id"],),
+        )
+        latest = cur.fetchone()
+        if latest is not None and int(latest["approval_id"]) != approval_id:
+            raise ApprovalRequiredError(
+                f"create_ticket blocked: approval_id={approval_id} was superseded by "
+                f"newer decision approval_id={latest['approval_id']} ({latest['decision']!r})."
+            )
+
+        # Validate any cited_sources exist in the database (zero fabricated citation IDs)
+        clean_sources = list(dict.fromkeys(cited_sources or []))
+        bad_sources: list[str] = []
+        for sid in clean_sources:
+            if not isinstance(sid, str):
+                bad_sources.append(str(sid))
+                continue
+            if sid.startswith("REV:") and sid[4:].isdigit():
+                cur.execute("SELECT 1 FROM reviews WHERE review_id = %s", (int(sid[4:]),))
+                if cur.fetchone() is None:
+                    bad_sources.append(sid)
+            elif sid.startswith("FDA:") and sid[4:]:
+                cur.execute("SELECT 1 FROM fda_recalls WHERE recall_number = %s", (sid[4:],))
+                if cur.fetchone() is None:
+                    bad_sources.append(sid)
+            else:
+                bad_sources.append(sid)
+        if bad_sources:
+            raise ValueError(f"Unknown or malformed cited_sources: {bad_sources}")
+
         # Idempotency check: one approval -> at most one ticket
         cur.execute(
             "SELECT ticket_id, approval_id, investigation_id, parent_asin, title, priority, status, created_at "
@@ -284,7 +341,7 @@ def create_ticket_gated(
                 title.strip(),
                 body.strip(),
                 norm_priority,
-                Jsonb(list(cited_sources or [])),
+                Jsonb(clean_sources),
             ),
         )
         ticket = cur.fetchone()
