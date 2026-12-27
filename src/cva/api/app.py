@@ -1,4 +1,4 @@
-"""FastAPI application serving the Consumer Voice Control Tower (historical data ends 2023)."""
+"""FastAPI application serving the Consumer Voice Control Tower."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
-from sqlalchemy import Numeric, Select, desc, func, select, text
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import Numeric, Select, column, desc, func, select, table, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -24,8 +25,17 @@ from cva.auth import (
 from cva.automation.replay import BRIEF_VERSION
 from cva.config import get_settings
 from cva.db import get_pooled_conn
-from cva.detection.engine import RULE_VERSION, SAFETY_TYPE
+from cva.detection.engine import RULE_VERSION, SAFETY_TYPE, TAGGING_MAX_RATING
 from cva.eval.metrics import load_human_labels
+from cva.ingestion.imports import (
+    MAX_BYTES,
+    ImportFormatError,
+    ParsedReviews,
+    parse_csv,
+    parse_rows,
+    store_reviews,
+    verify_signature,
+)
 from cva.logging_utils import get_json_logger
 from cva.mcp_server.tools import (
     ApprovalRequiredError,
@@ -52,7 +62,7 @@ from cva.sa_db import get_db_session
 from cva.tagging.estimator import MODEL_PRICING_PER_1M
 from cva.tagging.pipeline import PROMPT_VERSION
 
-DATA_TIMEFRAME_NOTE = "Historical replay: data ends in September 2023 (not live monitoring)."
+DATA_TIMEFRAME_NOTE = "Amazon sample data ends in September 2023. Imported reviews may be newer."
 
 logger = get_json_logger("cva.api")
 
@@ -60,9 +70,7 @@ logger = get_json_logger("cva.api")
 class Page:
     """Shared limit/offset query parameters for list endpoints."""
 
-    def __init__(
-        self, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)
-    ) -> None:
+    def __init__(self, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)) -> None:
         self.limit = limit
         self.offset = offset
 
@@ -89,6 +97,41 @@ class LoginRequest(BaseModel):
 class DecisionRequest(BaseModel):
     decision: Literal["approved", "rejected", "needs_evidence"]
     comment: str = Field(default="", max_length=2000)
+
+
+class FeedbackRequest(BaseModel):
+    verdict: Literal["real", "false_alarm", "unsure"]
+    comment: str = Field(default="", max_length=2000)
+
+
+SOURCE_PATTERN = r"^[a-z0-9_-]{2,40}$"
+RESERVED_SOURCE = "amazon_2023"
+
+
+class WebhookPayload(BaseModel):
+    source: str = Field(pattern=SOURCE_PATTERN)
+    reviews: list[dict[str, Any]] = Field(min_length=1, max_length=500)
+
+
+async def _read_limited(request: Request) -> bytes:
+    """Read a request body, stopping as soon as it is too large."""
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_BYTES:
+            raise HTTPException(status_code=413, detail="The upload is too large.")
+    return bytes(body)
+
+
+def _store(parsed: ParsedReviews, **kwargs: Any) -> dict[str, Any]:
+    if kwargs["source"] == RESERVED_SOURCE:
+        raise HTTPException(
+            status_code=422, detail=f"'{RESERVED_SOURCE}' is a reserved source name."
+        )
+    if not parsed.rows:
+        raise HTTPException(status_code=422, detail="No valid reviews were found.")
+    with get_pooled_conn(get_settings().as_role("api")) as conn:
+        return store_reviews(conn, parsed, **kwargs)
 
 
 class CreateTicketRequest(BaseModel):
@@ -188,7 +231,9 @@ def create_app() -> FastAPI:
             db.scalar(select(func.count(Product.parent_asin)).where(Product.upc.is_not(None))) or 0
         )
         total_reviews = db.scalar(select(func.count(Review.review_id))) or 0
-        tagged_reviews = db.scalar(select(func.count(ReviewTag.tag_id)).where(*_current_tags())) or 0
+        tagged_reviews = (
+            db.scalar(select(func.count(ReviewTag.tag_id)).where(*_current_tags())) or 0
+        )
         complaint_tags = (
             db.scalar(
                 select(func.count(ReviewTag.tag_id)).where(
@@ -211,7 +256,7 @@ def create_app() -> FastAPI:
             round(100.0 * verified_quotes / complaint_tags, 1) if complaint_tags > 0 else None
         )
 
-        # Monthly review & 1-2 star volume (last 24 months ending Sep 2023)
+        # Monthly review & 1-2 star volume (latest 24 months with reviews)
         monthly_rows = db.execute(
             select(
                 Review.review_month,
@@ -240,9 +285,7 @@ def create_app() -> FastAPI:
             .group_by(ReviewTag.complaint_type)
             .order_by(desc("cnt"))
         ).all()
-        top_types = [
-            {"complaint_type": r.complaint_type, "count": int(r.cnt)} for r in type_rows
-        ]
+        top_types = [{"complaint_type": r.complaint_type, "count": int(r.cnt)} for r in type_rows]
 
         return {
             "data_note": DATA_TIMEFRAME_NOTE,
@@ -322,7 +365,9 @@ def create_app() -> FastAPI:
             select(ProductRecallLink, FdaRecall)
             .join(FdaRecall, FdaRecall.recall_number == ProductRecallLink.recall_number)
             .where(ProductRecallLink.parent_asin == parent_asin)
-            .order_by(desc(ProductRecallLink.applies_to_product), desc(FdaRecall.recall_initiation_date))
+            .order_by(
+                desc(ProductRecallLink.applies_to_product), desc(FdaRecall.recall_initiation_date)
+            )
         ).all()
 
         metrics_rows = db.scalars(
@@ -349,7 +394,9 @@ def create_app() -> FastAPI:
                     "month": r.review_month.isoformat(),
                     "total_reviews": int(r.total_reviews),
                     "low_rating_1_2": int(r.low_rating_1_2),
-                    "avg_rating": round(float(r.avg_rating), 2) if r.avg_rating is not None else None,
+                    "avg_rating": round(float(r.avg_rating), 2)
+                    if r.avg_rating is not None
+                    else None,
                 }
                 for r in reversed(monthly_rows)
             ],
@@ -426,8 +473,25 @@ def create_app() -> FastAPI:
             .group_by(Investigation.alert_id)
             .subquery()
         )
+        verdicts = table(
+            "alert_feedback", column("feedback_id"), column("alert_id"), column("verdict")
+        )
+        latest_verdict = (
+            select(verdicts.c.verdict)
+            .where(verdicts.c.alert_id == Alert.alert_id)
+            .order_by(verdicts.c.feedback_id.desc())
+            .limit(1)
+            .correlate(Alert)
+            .scalar_subquery()
+        )
         stmt = (
-            select(Alert, Product.title, Product.brand, latest_inv_sub.c.latest_investigation_id)
+            select(
+                Alert,
+                Product.title,
+                Product.brand,
+                latest_inv_sub.c.latest_investigation_id,
+                latest_verdict.label("feedback"),
+            )
             .join(Product, Product.parent_asin == Alert.parent_asin)
             .outerjoin(latest_inv_sub, latest_inv_sub.c.alert_id == Alert.alert_id)
             .where(Alert.rule_version == rule_version)
@@ -464,8 +528,9 @@ def create_app() -> FastAPI:
                     "share_delta": a.share_delta,
                     "status": a.status,
                     "latest_investigation_id": latest_inv_id,
+                    "feedback": feedback,
                 }
-                for a, title, brand, latest_inv_id in rows
+                for a, title, brand, latest_inv_id, feedback in rows
             ],
         }
 
@@ -489,19 +554,127 @@ def create_app() -> FastAPI:
             "already_active": not created,
         }
 
+    @app.post("/api/alerts/{alert_id}/feedback", status_code=201)
+    def give_feedback(
+        alert_id: int,
+        payload: FeedbackRequest,
+        approver: CurrentUser = Depends(require_approver),
+        db: Session = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        """Record whether an alert was a real problem. The newest verdict counts."""
+        if db.get(Alert, alert_id) is None:
+            raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found.")
+        db.execute(
+            text(
+                "INSERT INTO alert_feedback (alert_id, verdict, comment, given_by)"
+                " VALUES (:alert_id, :verdict, :comment, :given_by)"
+            ),
+            {
+                "alert_id": alert_id,
+                "verdict": payload.verdict,
+                "comment": payload.comment.strip() or None,
+                "given_by": approver.email,
+            },
+        )
+        db.commit()
+        return {"alert_id": alert_id, "verdict": payload.verdict}
+
+    @app.post("/api/imports", status_code=201)
+    async def import_csv(
+        request: Request,
+        source: str = Query(pattern=SOURCE_PATTERN),
+        filename: str | None = Query(default=None, max_length=200),
+        dry_run: bool = False,
+        approver: CurrentUser = Depends(require_approver),
+    ) -> dict[str, Any]:
+        """Import a CSV sent as the request body. dry_run checks it without saving."""
+        try:
+            parsed = await run_in_threadpool(parse_csv, await _read_limited(request))
+        except ImportFormatError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        result: dict[str, Any] = {
+            "valid": len(parsed.rows),
+            "rejected": len(parsed.errors),
+            "errors": parsed.errors[:50],
+            "ignored_columns": parsed.ignored_columns,
+            "products": len({r.product_id for r in parsed.rows}),
+            "reviews_for_ai": sum(r.rating <= TAGGING_MAX_RATING for r in parsed.rows),
+        }
+        if not dry_run:
+            result |= await run_in_threadpool(
+                _store, parsed, source=source, uploaded_by=approver.email, filename=filename
+            )
+        return result
+
+    @app.get("/api/imports")
+    def list_imports(
+        user: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        rows = db.execute(
+            text(
+                """
+                SELECT b.*, (SELECT count(*) FROM reviews r
+                             WHERE r.import_batch_id = b.batch_id AND r.rating <= :max_rating
+                               AND NOT EXISTS (SELECT 1 FROM review_tags t
+                                               WHERE t.review_id = r.review_id
+                                                 AND t.prompt_version = :prompt
+                                                 AND t.model = :model)) AS untagged
+                FROM import_batches b ORDER BY b.batch_id DESC LIMIT 20
+                """
+            ),
+            {
+                "max_rating": TAGGING_MAX_RATING,
+                "prompt": PROMPT_VERSION,
+                "model": get_settings().llm_model,
+            },
+        ).mappings()
+        return {"items": [dict(r) for r in rows]}
+
+    @app.post("/api/webhooks/reviews", status_code=202)
+    async def review_webhook(
+        request: Request,
+        x_cva_timestamp: str = Header(default=""),
+        x_cva_signature: str = Header(default=""),
+    ) -> dict[str, Any]:
+        """Receive reviews from another system. Requests must be signed with WEBHOOK_SECRET."""
+        secret = get_settings().webhook_secret
+        if not secret:
+            raise HTTPException(status_code=404, detail="The review webhook is not enabled.")
+        body = await _read_limited(request)
+        if not verify_signature(
+            secret=secret, timestamp=x_cva_timestamp, body=body, signature=x_cva_signature
+        ):
+            raise HTTPException(status_code=401, detail="Invalid or expired signature.")
+        try:
+            payload = WebhookPayload.model_validate_json(body)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422, detail="Expected a source and 1 to 500 reviews."
+            ) from exc
+        parsed = parse_rows(payload.reviews)
+        stored = await run_in_threadpool(
+            _store, parsed, source=payload.source, uploaded_by="webhook"
+        )
+        return stored | {"rejected": len(parsed.errors), "errors": parsed.errors[:50]}
+
     @app.get("/api/jobs/{job_id}")
     def get_job(
         job_id: int,
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        row = db.execute(
-            text(
-                "SELECT job_id, alert_id, status, attempts, investigation_id, error_message"
-                " FROM investigation_jobs WHERE job_id = :job_id"
-            ),
-            {"job_id": job_id},
-        ).mappings().first()
+        row = (
+            db.execute(
+                text(
+                    "SELECT job_id, alert_id, status, attempts, investigation_id, error_message"
+                    " FROM investigation_jobs WHERE job_id = :job_id"
+                ),
+                {"job_id": job_id},
+            )
+            .mappings()
+            .first()
+        )
         if row is None:
             raise HTTPException(status_code=404, detail=f"Job {job_id} not found.")
         return dict(row)
@@ -549,7 +722,9 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         inv = db.get(Investigation, investigation_id)
         if inv is None:
-            raise HTTPException(status_code=404, detail=f"Investigation {investigation_id} not found.")
+            raise HTTPException(
+                status_code=404, detail=f"Investigation {investigation_id} not found."
+            )
         prod = db.get(Product, inv.parent_asin)
 
         # Pull actual cited review records referenced in recommendation/findings
@@ -645,7 +820,9 @@ def create_app() -> FastAPI:
         db.execute(select(func.lock_investigation(investigation_id)))
         inv = db.get(Investigation, investigation_id)
         if inv is None:
-            raise HTTPException(status_code=404, detail=f"Investigation {investigation_id} not found.")
+            raise HTTPException(
+                status_code=404, detail=f"Investigation {investigation_id} not found."
+            )
 
         approval = Approval(
             investigation_id=inv.investigation_id,
@@ -657,9 +834,7 @@ def create_app() -> FastAPI:
         )
         db.add(approval)
         if inv.alert_id is not None:
-            alert = db.scalar(
-                select(Alert).where(Alert.alert_id == inv.alert_id).with_for_update()
-            )
+            alert = db.scalar(select(Alert).where(Alert.alert_id == inv.alert_id).with_for_update())
             if alert is not None and alert.status != "ticket_created":
                 alert.status = payload.decision
         db.commit()
@@ -718,6 +893,8 @@ def create_app() -> FastAPI:
                     "priority": t.priority,
                     "status": t.status,
                     "cited_sources": t.cited_sources,
+                    "owner_team": t.owner_team,
+                    "due_date": t.due_date.isoformat() if t.due_date else None,
                     "created_at": t.created_at.isoformat(),
                 }
                 for t, prod_title in rows
@@ -816,7 +993,9 @@ def create_app() -> FastAPI:
         llm_usage = []
         for r in cache_rows:
             in_rate, out_rate = MODEL_PRICING_PER_1M.get(r.model, (0.30, 1.50))
-            est_usd = (int(r.in_tok) / 1_000_000) * in_rate + (int(r.out_tok) / 1_000_000) * out_rate
+            est_usd = (int(r.in_tok) / 1_000_000) * in_rate + (
+                int(r.out_tok) / 1_000_000
+            ) * out_rate
             llm_usage.append(
                 {
                     "model": r.model,
@@ -829,7 +1008,12 @@ def create_app() -> FastAPI:
 
         # Real eval CSV status (never invents precision/recall before hand-labeling)
         eval_csv = Path("data/eval/labeling_sample.csv")
-        eval_status: dict[str, Any] = {"exists": eval_csv.exists(), "total": 0, "labeled": 0, "blank": 0}
+        eval_status: dict[str, Any] = {
+            "exists": eval_csv.exists(),
+            "total": 0,
+            "labeled": 0,
+            "blank": 0,
+        }
         if eval_csv.exists():
             labels, total, unlabeled, invalid = load_human_labels(eval_csv)
             eval_status = {
@@ -840,18 +1024,46 @@ def create_app() -> FastAPI:
                 "invalid": invalid,
             }
 
-        usage = db.execute(
-            text(
-                "SELECT task_name, count(*) AS calls, sum(input_tokens) AS input_tokens,"
-                " sum(output_tokens) AS output_tokens, sum(est_cost_usd)::float AS est_cost_usd,"
-                " coalesce(sum(est_cost_usd) FILTER"
-                " (WHERE created_at >= date_trunc('day', NOW(), 'UTC')), 0)::float AS today_usd"
-                " FROM llm_usage_logs WHERE created_at > NOW() - INTERVAL '30 days'"
-                " GROUP BY task_name ORDER BY est_cost_usd DESC"
+        usage = (
+            db.execute(
+                text(
+                    "SELECT task_name, count(*) AS calls, sum(input_tokens) AS input_tokens,"
+                    " sum(output_tokens) AS output_tokens, sum(est_cost_usd)::float AS est_cost_usd,"
+                    " coalesce(sum(est_cost_usd) FILTER"
+                    " (WHERE created_at >= date_trunc('day', NOW(), 'UTC')), 0)::float AS today_usd"
+                    " FROM llm_usage_logs WHERE created_at > NOW() - INTERVAL '30 days'"
+                    " GROUP BY task_name ORDER BY est_cost_usd DESC"
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
 
-        ingestion_runs = db.scalars(select(IngestionRun).order_by(desc(IngestionRun.run_id)).limit(10)).all()
+        feedback = db.execute(
+            text(
+                """
+                SELECT a.complaint_type, count(*) FILTER (WHERE f.verdict = 'real') AS real,
+                       count(*) FILTER (WHERE f.verdict = 'false_alarm') AS false_alarm,
+                       count(*) FILTER (WHERE f.verdict = 'unsure') AS unsure
+                FROM (SELECT DISTINCT ON (alert_id) alert_id, verdict FROM alert_feedback
+                      ORDER BY alert_id, feedback_id DESC) f
+                JOIN alerts a USING (alert_id)
+                WHERE a.rule_version = :rule
+                GROUP BY a.complaint_type ORDER BY a.complaint_type
+                """
+            ),
+            {"rule": RULE_VERSION},
+        ).mappings()
+        deliveries = db.execute(
+            text(
+                "SELECT channel, status, count(*) AS count, max(error_message) AS last_error"
+                " FROM notifications GROUP BY channel, status ORDER BY channel, status"
+            )
+        ).mappings()
+
+        ingestion_runs = db.scalars(
+            select(IngestionRun).order_by(desc(IngestionRun.run_id)).limit(10)
+        ).all()
         job_runs = db.scalars(select(JobRun).order_by(desc(JobRun.job_run_id)).limit(20)).all()
 
         return {
@@ -869,6 +1081,8 @@ def create_app() -> FastAPI:
             },
             "eval_csv": eval_status,
             "llm_usage": llm_usage,
+            "alert_feedback": [dict(r) for r in feedback],
+            "notifications": [dict(r) for r in deliveries],
             "ai_spend": {
                 "today_usd": sum(u["today_usd"] for u in usage),
                 "daily_budget_usd": get_settings().llm_daily_budget_usd,

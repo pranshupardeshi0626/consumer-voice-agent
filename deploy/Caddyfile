@@ -5,5 +5,11 @@
 		X-Frame-Options DENY
 		Referrer-Policy same-origin
 	}
-	reverse_proxy ui:8501
+	# The only API path open to the internet. Requests must be signed.
+	handle /api/webhooks/* {
+		reverse_proxy api:8000
+	}
+	handle {
+		reverse_proxy ui:8501
+	}
 }

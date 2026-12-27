@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DbRole = Literal["api", "worker", "mcp"]
@@ -68,6 +68,11 @@ class Settings(BaseSettings):
     alert_safety_min_count: int = Field(default=1, ge=1)
     alert_min_tag_coverage: float = Field(default=0.95, ge=0.0, le=1.0)
 
+    # Integrations. Each stays off until its values are set.
+    webhook_secret: str = ""
+    slack_webhook_url: str = ""
+    app_url: str = ""
+
     # API / Auth / UI (Phase 8)
     api_base_url: str = "http://localhost:8000"
     jwt_secret: str = Field(default="")
@@ -88,6 +93,14 @@ class Settings(BaseSettings):
         return self.model_copy(
             update={"postgres_user": f"cva_{role}", "postgres_password": password}
         )
+
+    @model_validator(mode="after")
+    def _check_integrations(self) -> Settings:
+        if self.webhook_secret and len(self.webhook_secret) < 32:
+            raise ValueError("WEBHOOK_SECRET must be at least 32 characters")
+        if self.slack_webhook_url and not self.slack_webhook_url.startswith("https://"):
+            raise ValueError("SLACK_WEBHOOK_URL must start with https://")
+        return self
 
     @property
     def _db_location(self) -> str:

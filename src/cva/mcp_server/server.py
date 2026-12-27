@@ -57,7 +57,7 @@ def create_mcp_server() -> MCPServer:
         complaint_type: str | None = None,
         months: int = 12,
     ) -> dict[str, Any]:
-        """Get deterministic monthly review volume, average rating, and complaint metrics (historical data ends 2023)."""
+        """Get deterministic monthly review volume, average rating, and complaint metrics."""
         settings = get_settings().as_role("mcp")
         with get_conn(settings) as conn:
             return get_trend_tool(

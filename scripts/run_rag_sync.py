@@ -72,6 +72,11 @@ def main() -> None:
                     product_upc=p["upc"],
                     recalls=recalls,
                 )
+                conn.execute(
+                    "UPDATE products SET recalls_checked_at = NOW() WHERE parent_asin = %s",
+                    (p["parent_asin"],),
+                )
+                conn.commit()
                 matched = [m for m in links if m.applies_to_product]
                 contextual = [m for m in links if not m.applies_to_product]
                 total_fetched += len(recalls)

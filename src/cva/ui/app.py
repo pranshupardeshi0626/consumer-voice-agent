@@ -3,7 +3,7 @@
 Strict constraints enforced by automated tests:
 - Calls FastAPI ONLY (zero psycopg / sqlalchemy / DB imports).
 - Zero custom HTML, CSS, or JavaScript (pure native Streamlit widgets only).
-- Real Amazon Reviews 2023 data only (historical replay ending September 2023).
+- Real reviews only: Amazon Reviews 2023 plus anything the user imports.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ ACCENT_TEAL_LIGHT = "#14B8A6"
 MUTED_SLATE = "#64748B"
 AMBER = "#D97706"
 
+FEEDBACK_LABELS = {"real": "Yes, real", "false_alarm": "False alarm", "unsure": "Unsure"}
+
 STATUS_BADGES = {
     "open": "🔵 Open",
     "approved": "✅ Approved",
@@ -42,6 +44,10 @@ STATUS_BADGES = {
     "low": "○ Low",
     "none": "—",
 }
+
+IMPORT_TEMPLATE = (
+    "product_id,product_title,brand,upc,review_date,rating,review_title,review_text,external_id\n"
+)
 
 COMPLAINT_LABELS = {
     "safety_illness": "Safety / Illness",
@@ -88,8 +94,7 @@ def _style_chart(fig: go.Figure, *, height: int = 320, y_title: str = "") -> go.
 
 def _render_banner() -> None:
     st.info(
-        "🕒 **Historical replay:** Amazon Reviews 2023 dataset ends in September 2023 "
-        "(not live monitoring)."
+        "🕒 Amazon sample data ends in September 2023. Import your own reviews for current results."
     )
 
 
@@ -140,7 +145,7 @@ def _login_view() -> None:
 
 def _page_overview(client: ControlTowerClient, user: dict) -> None:
     st.title("Overview")
-    st.caption("Snapshot across 30 monitored grocery products from real Amazon Reviews 2023 data.")
+    st.caption("Snapshot across all monitored products.")
     data = client.get_overview()
     k = data["kpis"]
 
@@ -154,7 +159,7 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
     left, right = st.columns([1.25, 1.0])
     with left:
         st.subheader("Monthly Review & Low-Rating Trend")
-        st.caption("Volume tapers off after March 2023 as the dataset collection window ends.")
+        st.caption("Latest 24 months with reviews. Amazon sample volume drops after March 2023.")
         trend = data["monthly_trend"]
         if not trend:
             st.info("No monthly review data available yet.")
@@ -185,7 +190,7 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
 
     with right:
         st.subheader("Top Complaint Types")
-        st.caption("Counts from verified LLM tagging (1–3★: Oct 2022–Sep 2023, plus the 2022 eval sample).")
+        st.caption("Counts from verified LLM tagging of 1–3★ reviews.")
         top_types = data["top_complaint_types"]
         if not top_types:
             st.info("No complaint tags yet.")
@@ -253,6 +258,7 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
             "Rise": "New (0 base)" if a["is_cold_start"] else f"+{a['relative_rise'] * 100:.0f}%",
             "Investigation": f"#{a['latest_investigation_id']}" if a.get("latest_investigation_id") else "None",
             "Status": badge(a["status"]),
+            "Was It Real?": FEEDBACK_LABELS.get(a["feedback"], "Not reviewed"),
         }
         for a in alerts
     ]
@@ -271,6 +277,20 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
             st.caption("Read-only `viewer` role — running an investigation requires `approver` (403 server-side).")
         if st.button("Investigate Selected Alert", type="primary", disabled=not is_approver):
             _run_investigation(client, chosen_alert_id)
+
+        with st.form("feedback_form", clear_on_submit=True):
+            st.markdown("**Was this alert a real problem?** Your answers measure how accurate alerts are.")
+            verdict = st.radio(
+                "Verdict",
+                list(FEEDBACK_LABELS),
+                format_func=FEEDBACK_LABELS.get,
+                horizontal=True,
+                disabled=not is_approver,
+            )
+            note = st.text_input("Note (optional)", max_chars=2000, disabled=not is_approver)
+            if st.form_submit_button("Save Feedback", disabled=not is_approver):
+                client.give_feedback(chosen_alert_id, verdict, note)
+                st.success(f"Saved for alert #{chosen_alert_id}: {FEEDBACK_LABELS[verdict]}.")
 
 
 def _run_investigation(client: ControlTowerClient, alert_id: int) -> None:
@@ -571,6 +591,8 @@ def _page_tickets(client: ControlTowerClient) -> None:
                     "Product": f"{t['parent_asin']} — {(t['product_title'] or '')[:42]}",
                     "Title": t["title"],
                     "Priority": badge(t["priority"]),
+                    "Owner": t["owner_team"] or "—",
+                    "Due": t["due_date"] or "—",
                     "Status": badge(t["status"]),
                     "Sources": ", ".join(t.get("cited_sources") or []),
                 }
@@ -617,6 +639,83 @@ def _page_briefs(client: ControlTowerClient) -> None:
             f"{stats.get('month_alert_count', 0)} monthly alerts"
         ):
             st.markdown(b["summary_md"])
+
+
+def _page_import(client: ControlTowerClient, user: dict) -> None:
+    st.title("Import Reviews")
+    st.caption("Add your own reviews from a CSV file. Importing the same file twice adds nothing.")
+    if user.get("role") != "approver":
+        st.warning("Only an approver can import reviews.")
+    else:
+        with st.expander("File format"):
+            st.markdown(
+                "**Required columns:** `product_id`, `product_title`, `review_date` (YYYY-MM-DD), "
+                "`rating` (1 to 5), `review_text`\n\n"
+                "**Optional columns:** `brand` and `upc` (needed for recall checks), `review_title`, "
+                "`external_id`, `verified_purchase`\n\n"
+                "Save as UTF-8 CSV, up to 10,000 rows. Leave out customer names. Other columns are "
+                "ignored, and emails and phone numbers inside reviews are removed."
+            )
+            st.download_button(
+                "Download Template", IMPORT_TEMPLATE, "review_import_template.csv", "text/csv"
+            )
+        source = st.text_input("Source name", value="csv_upload", help="For example: shopify")
+        upload = st.file_uploader("CSV file", type=["csv"])
+        if upload:
+            content = upload.getvalue()
+            try:
+                check = client.import_csv(
+                    content, source=source, filename=upload.name, dry_run=True
+                )
+            except APIError as exc:
+                st.error(f"This file cannot be imported: {exc.detail}")
+            else:
+                st.info(
+                    f"{check['valid']:,} valid reviews for {check['products']:,} products, "
+                    f"{check['rejected']:,} rows with problems."
+                )
+                if check["ignored_columns"]:
+                    st.caption(f"Ignored columns: {', '.join(check['ignored_columns'])}")
+                if check["errors"]:
+                    st.dataframe(pd.DataFrame(check["errors"]), width="stretch", hide_index=True)
+                st.caption(
+                    f"The text of up to {check['reviews_for_ai']:,} reviews rated 1 to 3 stars will "
+                    "be sent to your AI provider, within the daily budget."
+                )
+                if st.button("Import Valid Reviews", type="primary", disabled=not check["valid"]):
+                    done = client.import_csv(
+                        content, source=source, filename=upload.name, dry_run=False
+                    )
+                    st.success(
+                        f"Added {done['inserted']:,} reviews ({done['duplicates']:,} already "
+                        "existed). Alerts appear on the Overview page after processing."
+                    )
+
+    st.subheader("Recent Imports")
+    batches = client.list_imports()["items"]
+    if not batches:
+        st.info("Nothing imported yet.")
+        return
+    rows = [
+        {
+            "Import #": b["batch_id"],
+            "Source": b["source"],
+            "File": b["filename"] or "—",
+            "Added": b["inserted"],
+            "Duplicates": b["duplicates"],
+            "Rejected": b["rejected"],
+            "Status": (
+                "Processing"
+                if not b["processed_at"]
+                else f"Done, {b['untagged']} could not be tagged"
+                if b["untagged"]
+                else "Done"
+            ),
+            "Imported": b["created_at"][:16].replace("T", " "),
+        }
+        for b in batches
+    ]
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 def _page_quality(client: ControlTowerClient) -> None:
@@ -699,6 +798,32 @@ def _page_quality(client: ControlTowerClient) -> None:
     else:
         st.info("No AI calls recorded yet. Calls made before cost tracking was added are not listed.")
 
+    st.subheader("Alert Accuracy (Human Feedback)")
+    if q["alert_feedback"]:
+        fb_rows = []
+        for f in q["alert_feedback"]:
+            judged = f["real"] + f["false_alarm"]
+            fb_rows.append(
+                {
+                    "Complaint": human_complaint(f["complaint_type"]),
+                    "Real": f["real"],
+                    "False Alarm": f["false_alarm"],
+                    "Unsure": f["unsure"],
+                    "Real Rate": f"{100 * f['real'] / judged:.0f}%" if judged else "—",
+                    "Enough to Tune?": "Yes" if judged >= 20 else f"{20 - judged} more needed",
+                }
+            )
+        st.dataframe(pd.DataFrame(fb_rows), width="stretch", hide_index=True)
+        st.caption("Adjust the ALERT_ settings only for types with at least 20 judged alerts.")
+    else:
+        st.info("No feedback yet. Judge alerts from the Overview page.")
+
+    st.subheader("Slack Deliveries")
+    if q["notifications"]:
+        st.dataframe(pd.DataFrame(q["notifications"]), width="stretch", hide_index=True)
+    else:
+        st.info("Nothing sent yet. Set SLACK_WEBHOOK_URL in `.env` to turn this on.")
+
     st.subheader("Ingestion Runs")
     if q["ingestion_runs"]:
         ing_rows = [
@@ -748,7 +873,7 @@ def main() -> None:
 
     with st.sidebar:
         st.title("Control Tower")
-        st.caption("Grocery QA · Historical Replay")
+        st.caption("Grocery QA")
         page = st.radio(
             "Navigate",
             [
@@ -757,6 +882,7 @@ def main() -> None:
                 "Alert Investigation",
                 "Tickets & History",
                 "Weekly Brief",
+                "Import Reviews",
                 "Quality",
             ],
             label_visibility="collapsed",
@@ -764,7 +890,6 @@ def main() -> None:
         st.divider()
         role_icon = "✅" if user["role"] == "approver" else "👀"
         st.markdown(f"**{user['display_name']}**  \n{role_icon} Role: `{user['role']}`")
-        st.caption("Data ends Sep 2023")
         if st.button("Sign out", width="stretch"):
             st.session_state.clear()
             st.rerun()
@@ -782,6 +907,8 @@ def main() -> None:
             _page_tickets(client)
         elif page == "Weekly Brief":
             _page_briefs(client)
+        elif page == "Import Reviews":
+            _page_import(client, user)
         elif page == "Quality":
             _page_quality(client)
     except APIError as exc:

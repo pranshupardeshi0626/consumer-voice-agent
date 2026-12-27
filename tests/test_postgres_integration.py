@@ -6,19 +6,13 @@ cva_test_<random> database and drops only that one.
 
 from __future__ import annotations
 
-import os
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 
 import psycopg
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -27,15 +21,12 @@ from sqlalchemy.orm import Session
 
 from cva.agents import jobs
 from cva.auth import authenticate, hash_password
-from cva.config import Settings
 from cva.detection.engine import DetectionConfig, run_detection
 from cva.mcp_server.tools import ApprovalRequiredError, create_ticket_gated
 from cva.providers.base import RateLimitError, TokenUsage
 from cva.providers.metering import BudgetExceededError, MeteredLLM, UsageMeter
 from cva.rag.retriever import search_similar_reviews
 
-ADMIN_URL = os.getenv("TEST_DATABASE_URL", "")
-pytestmark = pytest.mark.skipif(not ADMIN_URL, reason="TEST_DATABASE_URL is not set")
 MODEL = "test-model"
 REC = {
     "headline": "Inspect seal line",
@@ -43,40 +34,6 @@ REC = {
     "urgency": "high",
     "cited_sources": [],
 }
-
-
-@pytest.fixture(scope="module")
-def db_url() -> Iterator[str]:
-    name = f"cva_test_{uuid.uuid4().hex}"
-    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
-        admin.execute(f"CREATE DATABASE {name}")
-        try:
-            url = urlsplit(ADMIN_URL)._replace(path=f"/{name}").geturl()
-            root = Path(__file__).parents[1]
-            with psycopg.connect(url) as conn:  # Upgrade a database that predates migrations
-                conn.execute((root / "sql" / "init.sql").read_text(encoding="utf-8"))
-            config = Config()
-            config.set_main_option("script_location", str(root / "migrations"))
-            config.attributes["url"] = url.replace("postgresql://", "postgresql+psycopg://", 1)
-            command.upgrade(config, "head")
-            command.upgrade(config, "head")  # Running again changes nothing
-            yield url
-        finally:
-            admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
-
-
-@pytest.fixture
-def conn(db_url: str) -> Iterator[psycopg.Connection]:
-    with psycopg.connect(db_url, row_factory=dict_row) as c:
-        yield c
-
-
-@pytest.fixture
-def asin(conn: psycopg.Connection) -> str:
-    value = uuid.uuid4().hex[:10]
-    conn.execute("INSERT INTO products (parent_asin, title) VALUES (%s, 'Tea')", (value,))
-    conn.commit()
-    return value
 
 
 def _investigation(conn: psycopg.Connection, asin: str) -> int:
@@ -91,9 +48,7 @@ def _investigation(conn: psycopg.Connection, asin: str) -> int:
 
 
 def _decide(conn: psycopg.Connection, inv: int, decision: str, *, commit: bool = True) -> int:
-    conn.execute(
-        "SELECT 1 FROM investigations WHERE investigation_id = %s FOR UPDATE", (inv,)
-    )
+    conn.execute("SELECT 1 FROM investigations WHERE investigation_id = %s FOR UPDATE", (inv,))
     row = conn.execute(
         "INSERT INTO approvals (investigation_id, decision, decided_by)"
         " VALUES (%s, %s, 'qa@example.com') RETURNING approval_id",
@@ -185,8 +140,8 @@ def _review(conn, asin: str, month: date, tag: str | None = None, vec: bool = Fa
 
 
 def test_untagged_baseline_suppresses_spike_until_tagged(conn, asin) -> None:
-    for _ in range(4):
-        _review(conn, asin, date(2022, 12, 1))
+    for month in (10, 11, 12):
+        _review(conn, asin, date(2022, month, 1))
     for _ in range(6):
         _review(conn, asin, date(2023, 1, 1), "expired_stale")
 
@@ -236,8 +191,14 @@ def _denied(conn: psycopg.Connection, role: str, sql: str) -> bool:
 @pytest.mark.parametrize(
     ("role", "sql"),
     [
-        ("cva_mcp", "INSERT INTO approvals (investigation_id, decision, decided_by) VALUES (1, 'approved', 'x')"),
-        ("cva_worker", "INSERT INTO approvals (investigation_id, decision, decided_by) VALUES (1, 'approved', 'x')"),
+        (
+            "cva_mcp",
+            "INSERT INTO approvals (investigation_id, decision, decided_by) VALUES (1, 'approved', 'x')",
+        ),
+        (
+            "cva_worker",
+            "INSERT INTO approvals (investigation_id, decision, decided_by) VALUES (1, 'approved', 'x')",
+        ),
         ("cva_worker", "INSERT INTO tickets (title) VALUES ('x')"),
         ("cva_mcp", "SELECT * FROM users"),
         ("cva_worker", "SELECT * FROM users"),
@@ -266,38 +227,6 @@ def test_limited_roles_can_file_an_approved_ticket(conn, asin, role) -> None:
 # --- Job queue
 
 
-@pytest.fixture
-def settings(db_url: str) -> Settings:
-    u = urlsplit(db_url)
-    return Settings(
-        _env_file=None,
-        postgres_host=u.hostname,
-        postgres_port=u.port,
-        postgres_user=u.username,
-        postgres_password=u.password,
-        postgres_db=u.path[1:],
-        llm_model=MODEL,
-        llm_daily_budget_usd=1000,
-    )
-
-
-@pytest.fixture
-def alert(conn, asin) -> Iterator[int]:
-    alert_id = conn.execute(
-        "INSERT INTO alerts (parent_asin, complaint_type, period_month, rule_version,"
-        " alert_severity, complaint_count, total_reviews, complaint_share, baseline_avg_count,"
-        " baseline_avg_share, share_delta, thresholds_json) VALUES"
-        " (%s, 'expired_stale', '2023-03-01', 't', 'high', 6, 10, 0.6, 1, 0.1, 0.5, '{}')"
-        " RETURNING alert_id",
-        (asin,),
-    ).fetchone()["alert_id"]
-    conn.commit()
-    yield alert_id
-    conn.rollback()
-    conn.execute("DELETE FROM investigation_jobs")
-    conn.commit()
-
-
 class _FakeLLM:
     name, model = "test", MODEL
 
@@ -309,12 +238,21 @@ class _FakeLLM:
         if self.error:
             raise self.error
         fields = {
-            "InvestigatorOutput": {"summary": "s", "recall_assessment": "none",
-                                   "claims_recall_applies": False, "evidence_sufficient": False},
+            "InvestigatorOutput": {
+                "summary": "s",
+                "recall_assessment": "none",
+                "claims_recall_applies": False,
+                "evidence_sufficient": False,
+            },
             "CheckerOutput": {"verdict": "insufficient_evidence"},
-            "WriterOutput": {"outcome": "insufficient_evidence", "headline": "h",
-                             "recommended_action": "a", "owner_team": "QA", "urgency": "low",
-                             "rationale": "r"},
+            "WriterOutput": {
+                "outcome": "insufficient_evidence",
+                "headline": "h",
+                "recommended_action": "a",
+                "owner_team": "QA",
+                "urgency": "low",
+                "rationale": "r",
+            },
         }[response_schema.__name__]
         return response_schema(**fields).model_dump_json(), TokenUsage(10, 5)
 
@@ -326,9 +264,7 @@ def _providers(llm: _FakeLLM):
 
 def _job(conn, job_id: int) -> dict:
     conn.rollback()
-    return conn.execute(
-        "SELECT * FROM investigation_jobs WHERE job_id = %s", (job_id,)
-    ).fetchone()
+    return conn.execute("SELECT * FROM investigation_jobs WHERE job_id = %s", (job_id,)).fetchone()
 
 
 def test_repeated_clicks_share_one_job(conn, alert) -> None:
@@ -407,7 +343,9 @@ def test_budget_stops_calls_before_they_are_made(conn, settings) -> None:
     with pytest.raises(BudgetExceededError):
         metered.generate_structured(response_schema=CheckerOutput, **call)
     assert llm.calls == 1
-    row = conn.execute("SELECT task_name, input_tokens, output_tokens FROM llm_usage_logs").fetchone()
+    row = conn.execute(
+        "SELECT task_name, input_tokens, output_tokens FROM llm_usage_logs"
+    ).fetchone()
     assert row == {"task_name": "budget_test", "input_tokens": 10, "output_tokens": 5}
 
 

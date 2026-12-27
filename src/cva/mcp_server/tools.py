@@ -9,7 +9,7 @@ Tools:
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -20,7 +20,8 @@ from cva.rag.retriever import search_similar_reviews
 from cva.tagging.pipeline import PROMPT_VERSION
 
 _DISALLOWED_APPROVERS = {"", "agent", "llm", "system", "bot", "auto", "mcp", "ai", "writer", "checker"}
-_VALID_PRIORITIES = {"low", "medium", "high", "critical"}
+_DUE_DAYS = {"critical": 1, "high": 3, "medium": 7, "low": 14}
+_VALID_PRIORITIES = set(_DUE_DAYS)
 
 
 class ApprovalRequiredError(PermissionError):
@@ -113,7 +114,7 @@ def get_trend_tool(
 
     return {
         "product": dict(prod),
-        "data_note": "Historical Amazon data ending September 2023 (historical replay, not live).",
+        "data_note": "Amazon sample data ends in September 2023. Imported reviews may be newer.",
         "monthly_reviews": [
             {**dict(r), "review_month": r["review_month"].isoformat()} for r in monthly_reviews
         ],
@@ -337,8 +338,8 @@ def create_ticket_gated(
             """
             INSERT INTO tickets (
                 approval_id, investigation_id, parent_asin,
-                title, body, priority, status, cited_sources
-            ) VALUES (%s, %s, %s, %s, %s, %s, 'open', %s)
+                title, body, priority, status, cited_sources, owner_team, due_date
+            ) VALUES (%s, %s, %s, %s, %s, %s, 'open', %s, %s, %s)
             RETURNING ticket_id, approval_id, investigation_id, parent_asin, title, priority, status, created_at
             """,
             (
@@ -349,6 +350,8 @@ def create_ticket_gated(
                 body,
                 priority,
                 Jsonb(clean_sources),
+                str(rec.get("owner_team") or "").strip()[:100] or None,
+                datetime.now(UTC).date() + timedelta(days=_DUE_DAYS[priority]),
             ),
         )
         ticket = cur.fetchone()

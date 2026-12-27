@@ -9,7 +9,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-from cva.providers.base import ProviderError, RateLimitError, TokenUsage
+from cva.providers.base import EmptyReplyError, ProviderError, RateLimitError, TokenUsage
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -101,7 +101,7 @@ class GeminiLLMProvider:
                 )
                 raw = response.text or ""
                 if not raw.strip():
-                    raise ProviderError("Gemini returned an empty response body")
+                    raise EmptyReplyError("Gemini returned an empty response body")
                 usage_meta = getattr(response, "usage_metadata", None)
                 usage = TokenUsage(
                     input_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
@@ -118,6 +118,8 @@ class GeminiLLMProvider:
 
         if last_exc and _is_rate_limit_error(last_exc):
             raise RateLimitError(f"Gemini rate limit exhausted: {last_exc}") from last_exc
+        if isinstance(last_exc, EmptyReplyError):
+            raise last_exc
         raise ProviderError(f"Gemini call failed: {last_exc}") from last_exc
 
 

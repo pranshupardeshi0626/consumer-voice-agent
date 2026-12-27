@@ -79,6 +79,26 @@ class ControlTowerClient:
     def investigate_alert(self, alert_id: int) -> dict[str, Any]:
         return self._request("POST", f"/api/alerts/{alert_id}/investigate")
 
+    def give_feedback(self, alert_id: int, verdict: str, comment: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/alerts/{alert_id}/feedback",
+            json={"verdict": verdict, "comment": comment},
+        )
+
+    def import_csv(
+        self, content: bytes, *, source: str, filename: str, dry_run: bool
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/imports",
+            params={"source": source, "filename": filename[:200], "dry_run": dry_run},
+            content=content,
+        )
+
+    def list_imports(self) -> dict[str, Any]:
+        return self._request("GET", "/api/imports")
+
     def get_job(self, job_id: int) -> dict[str, Any]:
         return self._request("GET", f"/api/jobs/{job_id}")
 

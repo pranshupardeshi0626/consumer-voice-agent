@@ -56,7 +56,7 @@ RULES:
 - Every factual claim must cite valid source_ids present in the evidence bundle.
 - Never claim a contextual_only FDA recall applies to this product.
 - If forced_insufficient=True OR the Checker returned insufficient_evidence, set outcome="insufficient_evidence" and recommend monitoring/collecting more evidence rather than guessing a root cause.
-- Note that this dataset is historical Amazon data ending in 2023 (historical replay, not live monitoring).
+- If the period is in 2023 or earlier, note that the data is historical, not live monitoring.
 """
 
 
@@ -95,7 +95,9 @@ def format_evidence_for_prompt(bundle: EvidenceBundle) -> str:
         lines.append("")
 
     lines.append(f"VERIFIED_MATCHED_RECALLS ({len(bundle.matched_recalls)} items):")
-    if not bundle.matched_recalls:
+    if not bundle.recalls_checked:
+        lines.append("  (NOT CHECKED YET: say the recall status is unknown, not that none apply)")
+    elif not bundle.matched_recalls:
         lines.append("  (none — DO NOT claim any FDA recall applies to this product)")
     for rec in bundle.matched_recalls:
         body = (
@@ -301,6 +303,7 @@ def build_investigation_graph(llm: LLMProvider):
             f"Complaint focus: {state['complaint_type']} | Period: {state.get('period_month')}\n"
             f"forced_insufficient: {forced_insufficient}\n\n"
             f"VALID_SOURCE_IDS: {sorted(bundle.valid_source_ids)}\n"
+            f"RECALLS_CHECKED: {bundle.recalls_checked}\n"
             f"VERIFIED_MATCHED_RECALLS_COUNT: {len(bundle.matched_recalls)}\n"
             f"INVESTIGATOR_DRAFT: {state['investigator_output']}\n"
             f"CHECKER_RESULT: {state['checker_output']}\n"

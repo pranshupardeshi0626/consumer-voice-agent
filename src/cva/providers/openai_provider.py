@@ -8,7 +8,7 @@ import time
 from openai import OpenAI
 from pydantic import BaseModel
 
-from cva.providers.base import ProviderError, RateLimitError, TokenUsage
+from cva.providers.base import EmptyReplyError, ProviderError, RateLimitError, TokenUsage
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -94,7 +94,7 @@ class OpenAILLMProvider:
                 msg = completion.choices[0].message
                 raw = msg.content or ""
                 if not raw.strip():
-                    raise ProviderError("OpenAI returned an empty response body")
+                    raise EmptyReplyError("OpenAI returned an empty response body")
                 usage_obj = completion.usage
                 usage = TokenUsage(
                     input_tokens=int(getattr(usage_obj, "prompt_tokens", 0) or 0),
@@ -109,6 +109,8 @@ class OpenAILLMProvider:
 
         if last_exc and _is_rate_limit_error(last_exc):
             raise RateLimitError(f"OpenAI rate limit exhausted: {last_exc}") from last_exc
+        if isinstance(last_exc, EmptyReplyError):
+            raise last_exc
         raise ProviderError(f"OpenAI call failed: {last_exc}") from last_exc
 
 

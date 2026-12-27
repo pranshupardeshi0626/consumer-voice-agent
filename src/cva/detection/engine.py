@@ -170,6 +170,12 @@ def compute_monthly_metrics(
             coverage.get((asin, shift_month(period_month, -k)), 1.0) >= min_tag_coverage
             for k in range(baseline_months + 1)
         )
+        if coverage_by_product_month is not None:
+            # A month without reviews is missing data, for example before a product's first import
+            baseline_complete = baseline_complete and all(
+                (asin, shift_month(period_month, -k)) in totals_by_product_month
+                for k in range(1, baseline_months + 1)
+            )
 
         rows.append(
             MonthlyMetricRow(
@@ -348,8 +354,12 @@ def run_detection(
     prompt_version: str = PROMPT_VERSION,
     as_of_month: date | None = None,
     target_month: date | None = None,
+    products: set[str] | None = None,
 ) -> tuple[DetectionSummary, list[AlertCandidate]]:
-    """Compute monthly metrics, evaluate alerts, and persist both idempotently."""
+    """Compute monthly metrics, evaluate alerts, and persist both idempotently.
+
+    Set products to update only those products.
+    """
     totals, counts = load_counts_from_db(
         conn,
         model=model,
@@ -365,6 +375,8 @@ def run_detection(
         ),
         min_tag_coverage=config.min_tag_coverage,
     )
+    if products is not None:
+        metrics = [m for m in metrics if m.parent_asin in products]
     alerts = evaluate_alerts(metrics, config, target_month=target_month)
 
     summary = DetectionSummary(
@@ -427,7 +439,17 @@ def run_detection(
                     thresholds_json
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (parent_asin, complaint_type, period_month, rule_version)
-                DO NOTHING
+                DO UPDATE SET
+                    alert_severity = EXCLUDED.alert_severity,
+                    complaint_count = EXCLUDED.complaint_count,
+                    total_reviews = EXCLUDED.total_reviews,
+                    complaint_share = EXCLUDED.complaint_share,
+                    baseline_avg_count = EXCLUDED.baseline_avg_count,
+                    baseline_avg_share = EXCLUDED.baseline_avg_share,
+                    relative_rise = EXCLUDED.relative_rise,
+                    share_delta = EXCLUDED.share_delta
+                WHERE alerts.complaint_count <> EXCLUDED.complaint_count
+                RETURNING (xmax = 0) AS inserted
                 """,
                 (
                     a.parent_asin,
@@ -445,7 +467,8 @@ def run_detection(
                     Jsonb(a.thresholds),
                 ),
             )
-            if cur.rowcount == 1:
+            row = cur.fetchone()
+            if row and row["inserted"]:
                 summary.alerts_inserted += 1
             else:
                 summary.alerts_deduplicated += 1

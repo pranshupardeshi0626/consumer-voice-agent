@@ -190,6 +190,8 @@ class Ticket(Base):
     priority: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     cited_sources: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    owner_team: Mapped[str | None] = mapped_column(Text)
+    due_date: Mapped[date | None] = mapped_column(Date)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

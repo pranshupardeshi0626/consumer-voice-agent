@@ -31,6 +31,9 @@ flowchart LR
     API -->|queues jobs| PG
     PG --> WRK["Investigation Worker"]
     WRK --> LG
+    SHOP["CSV upload / signed webhook"] --> API
+    WRK -->|tags and checks imports| PG
+    WRK --> SLK["Slack"]
     MCP --> API
     API --> UI["Native Streamlit + Plotly UI (API-only)"]
     USER["Human (viewer / approver)"] --> UI
@@ -112,8 +115,37 @@ All ports are open to this computer only. For public access, point a domain at t
 .venv\Scripts\pytest.exe -v
 ```
 
+### Importing Your Own Reviews
+Approvers can upload a CSV on the **Import Reviews** page. Checking the file is free and saves nothing. After import, the worker tags `1–3★` reviews, checks recalls, and raises alerts by itself.
+
+* **Required columns:** `product_id`, `product_title`, `review_date` (`YYYY-MM-DD`), `rating` (`1–5`), `review_text`
+* **Optional columns:** `brand`, `upc`, `review_title`, `external_id`, `verified_purchase`
+* **Limits:** `10,000` rows and `10 MB` per import. Importing the same review again adds nothing.
+* **Privacy:** emails and phone numbers in the text are removed before saving. Unknown columns are ignored. Names inside the text are not removed.
+
+Other systems can send reviews to `POST /api/webhooks/reviews`. Set `WEBHOOK_SECRET` (at least 32 characters) in `.env`, then sign each request:
+
+```python
+import hashlib, hmac, json, time
+import httpx
+
+body = json.dumps({"source": "my_shop", "reviews": [{
+    "product_id": "SKU-1", "product_title": "Green Tea", "review_date": "2026-12-01",
+    "rating": 1, "review_text": "Arrived stale", "external_id": "review-981",
+}]}).encode()
+timestamp = str(int(time.time()))  # Requests older than 5 minutes are refused
+signature = hmac.new(WEBHOOK_SECRET.encode(), timestamp.encode() + b"." + body, hashlib.sha256)
+httpx.post(url, content=body, headers={
+    "X-CVA-Timestamp": timestamp, "X-CVA-Signature": "sha256=" + signature.hexdigest(),
+})
+```
+
+### Slack Messages and Alert Feedback
+* **Slack:** set `SLACK_WEBHOOK_URL` in `.env` to send new alerts and approved tickets to a channel. An alert that becomes critical is sent again, even if someone already closed it. Failed messages are retried up to `5` times. Only alerts for this month or last month are sent. Set `APP_URL` to add a link to the app.
+* **Feedback:** on each alert, approvers can record whether it was real, a false alarm, or unsure. The Quality page shows the result per complaint type. Feedback does not change the detection rules by itself.
+
 ### Screenshots
-*No screenshots are committed yet — capture them locally after signing in at `http://localhost:8502` (Overview, Products, Alert Investigation, Tickets & History, Weekly Brief, Quality).*
+*No screenshots are committed yet — capture them locally after signing in at `http://localhost:8502` (Overview, Products, Alert Investigation, Tickets & History, Weekly Brief, Import Reviews, Quality).*
 
 ---
 
@@ -128,19 +160,21 @@ All ports are open to this computer only. For public access, point a domain at t
 | `review_embeddings` | `1,688 / 2,509` | `gemini-embedding-001` (`768` dims, pgvector HNSW). Covers every tagged 2023 review; the `821` reviews tagged later for the Oct–Dec 2022 baseline are not embedded |
 | `fda_recalls` / `product_recall_links` | `69` / `75` | All `30` products checked against live openFDA, reading every result page: **`1` product-line match** (`B08F641QFR` Pamela's Baking & Pancake Mix) and **`74` `contextual_only`** |
 | `monthly_metrics` / `alerts` | `928` / `82` | Rules `r1.1`: **`14` spike alerts** on fully tagged baselines and **`68` safety reports** for human review (`4` critical, `75` high, `3` warning). The `49` superseded `r1.0` alerts are kept for comparison (see below) |
-| `investigations` | `2` | Both were run under the older rules, before evidence was limited to the alert month. For alert `#66` (Twinings, March), only `2` of `8` cited reviews were from March |
+| `investigations` | `3` | The latest (alert `#178`) ran under `r1.1`: all `8` cited reviews are from the alert month, March 2023, with verified quotes, for `$0.0025`. The first two were run under the older rules, before evidence was limited to the alert month. For alert `#66` (Twinings, March), only `2` of `8` cited reviews were from March |
 | `weekly_briefs` / `job_runs` | `44` / `33` | Jan–Sep 2023 replay (`b1.1`; `44` older `b1.0` briefs kept). Rerunning the replay added `0` alerts and `0` briefs |
-| Tagging accuracy (`n=199`) | **`81.4%`** (Macro F1 **`0.713`**) | Beats `keyword_regex_baseline` (`62.8%`, Macro F1 `0.478`); `98.5%` quotes verified, `42.4%` exact severity match (see breakdown below) |
-| Automated tests & lint | `114 passed` / clean | Includes `28` tests against real PostgreSQL: approval gate, database roles, job queue, budget cap, login limits, baseline coverage, and evidence dates |
+| Tagging accuracy (`n=199`, **provisional**) | **`81.4%`** (Macro F1 **`0.713`**) | Human labels are still being checked, so this may change. Beats `keyword_regex_baseline` (`62.8%`, Macro F1 `0.478`); `98.5%` quotes verified, `42.4%` exact severity match (see breakdown below) |
+| Automated tests & lint | `147 passed` / clean | Includes `53` tests against real PostgreSQL: review imports, Slack delivery, alert feedback, approval gate, database roles, job queue, budget cap, login limits, baseline coverage, and evidence dates |
 
 ### Correction: Earlier Spike Alerts Were Overstated
 Earlier versions of this README reported `28` "real 3-month baseline spikes". That was wrong. Only `7–9%` of Oct–Dec 2022 reviews had been tagged, against `100%` from January 2023, so baselines were too low and ordinary months looked like spikes.
 
 After tagging the missing `821` reviews, **`10` of those `28` alerts still hold**. For example, the Twinings March 2023 alert is a `+200%` rise, not `+600%`. Rules `r1.1` now refuse to raise a spike unless at least `95%` of `1–3★` reviews are tagged in the alert month and every baseline month.
 
-### Tagging Evaluation (`n=199` Hand-Labeled Blind Holdout)
+### Tagging Evaluation (Provisional, `n=199`)
 
-Scored against `199/200` independently hand-labeled reviews (`1` blank row skipped, `0` invalid, no prompt or baseline tuning before scoring) using `gemini-3.5-flash-lite` (`prompt_version=v1.0`):
+> **Provisional:** the project owner is still checking the human labels, so every score in this section may change.
+
+Scored against `199/200` labeled reviews (`1` blank row skipped, `0` invalid, no prompt or baseline tuning before scoring) using `gemini-3.5-flash-lite` (`prompt_version=v1.0`):
 
 | Model | Accuracy | Macro-P | Macro-R | Macro-F1 |
 | :--- | ---: | ---: | ---: | ---: |
@@ -181,8 +215,10 @@ Scored against `199/200` independently hand-labeled reviews (`1` blank row skipp
 
 ## Honest Limitations
 1. **Historical cutoff (September 2023):** Data ends `2023-09-07`, and review volume drops >50% after March 2023 (`1,355` in Mar → `609` in Apr → `142` in Aug → `5` in Sep). Not live monitoring.
-2. **Eval sample size & known class weaknesses (`n=199`):** `safety_illness` has only `6` labeled examples (`F1=0.500`, wide uncertainty), `other_complaint` has low recall (`0.238`) because mixed/size/price complaints spill into `quality_taste` or `wrong_missing_item`, `wrong_missing_item` over-predicts (`P=0.581`), and exact severity agreement is `42.4%` (subjective boundary between `low`/`medium`/`high`/`critical`). `1` of `200` rows remained blank.
-3. **Safety alerts are deliberately noisy:** every tagged `safety_illness` report raises an alert, but the tagger's precision on that class is only `0.40` (`n=6` labeled). Treat them as a review queue, not confirmed incidents.
+2. **Provisional eval, small sample & known class weaknesses (`n=199`):** The labels are still being checked. `safety_illness` has only `6` labeled examples (`F1=0.500`, wide uncertainty), `other_complaint` has low recall (`0.238`) because mixed/size/price complaints spill into `quality_taste` or `wrong_missing_item`, `wrong_missing_item` over-predicts (`P=0.581`), and exact severity agreement is `42.4%` (subjective boundary between `low`/`medium`/`high`/`critical`). `1` of `200` rows remained blank.
+3. **Safety alerts are deliberately noisy:** every tagged `safety_illness` report raises an alert, but the tagger's provisional precision on that class is only `0.40` (`n=6` labeled). Treat them as a review queue, not confirmed incidents.
 4. **`4–5★` reviews untagged:** Zero `4–5★` reviews are tagged, which can miss defects buried inside mixed high-rating reviews.
 5. **Metadata quirks:** `Crystal Light` title is URL-encoded in Amazon's raw metadata; legal brand variants (`Haribo` vs `Haribo of America, Inc.`) were treated separately during selection; `355` rows share exact `(parent_asin, date, lower(text))`.
 6. **No SSO or MFA:** accounts are email and password only. Everyone using the web UI shares its address, so the per-address login limit applies to them together.
+7. **Imported reviews need history before spikes appear:** a spike needs reviews in each of the `3` previous months. Safety reports alert from the first review.
+8. **Some imported reviews may stay untagged:** a review the AI refuses or answers badly is given up on after at most `3` tries. The Import Reviews page shows how many are untagged.

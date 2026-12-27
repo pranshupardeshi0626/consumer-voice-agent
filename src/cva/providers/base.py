@@ -16,6 +16,10 @@ class RateLimitError(ProviderError):
     """Raised when rate-limit retries are exhausted."""
 
 
+class EmptyReplyError(ProviderError):
+    """Raised when the model answers with nothing, usually because it refused the text."""
+
+
 @dataclass(slots=True)
 class TokenUsage:
     input_tokens: int = 0

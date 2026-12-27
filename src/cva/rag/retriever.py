@@ -53,6 +53,7 @@ class EvidenceBundle(BaseModel):
     reviews: list[ReviewEvidence] = Field(default_factory=list)
     matched_recalls: list[RecallEvidence] = Field(default_factory=list)
     contextual_recalls: list[RecallEvidence] = Field(default_factory=list)
+    recalls_checked: bool = True
 
     @property
     def valid_source_ids(self) -> set[str]:
@@ -240,7 +241,12 @@ def retrieve_evidence(
         parent_asin=parent_asin,
         as_of_date=recall_cutoff,
     )
+    checked = conn.execute(
+        "SELECT recalls_checked_at IS NOT NULL AS ok FROM products WHERE parent_asin = %s",
+        (parent_asin,),
+    ).fetchone()
     return EvidenceBundle(
+        recalls_checked=bool(checked and checked["ok"]),
         parent_asin=parent_asin,
         query=query,
         reviews=reviews,

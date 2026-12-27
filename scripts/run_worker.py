@@ -1,4 +1,4 @@
-"""CLI: Run queued investigations until stopped. Finishes the current job before exiting."""
+"""CLI: Run investigations, process imports, and send notifications until stopped."""
 
 from __future__ import annotations
 
@@ -7,13 +7,16 @@ import os
 import signal
 import socket
 import threading
+import time
 import uuid
 
 import psycopg
 
 from cva.agents.jobs import claim_job, logger, run_job
+from cva.automation.notify import send_notifications
 from cva.config import get_settings
 from cva.db import get_conn
+from cva.ingestion.process import process_imports
 
 
 def main() -> None:
@@ -29,7 +32,10 @@ def main() -> None:
         signal.signal(sig, lambda *_: stop.set())
 
     logger.info("worker_started", extra={"structured": {"worker_id": worker_id}})
+    imports_paused_until = 0.0
+    import_failures = 0
     while not stop.is_set():
+        busy = False
         try:
             with get_conn(settings) as conn:
                 job = claim_job(conn, worker_id)
@@ -38,9 +44,32 @@ def main() -> None:
                 logger.info(
                     "job_finished", extra={"structured": {"job_id": job["job_id"], "status": status}}
                 )
-                continue
+                busy = True
+            elif time.monotonic() >= imports_paused_until:
+                try:
+                    busy = process_imports(settings)
+                    import_failures = 0
+                except psycopg.OperationalError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - imports must not stop investigations
+                    # Rate limit, budget, or a bug: wait 1, 2, 4... up to 60 minutes
+                    pause = min(3600, 60 * 2 ** min(import_failures, 6))
+                    import_failures += 1
+                    imports_paused_until = time.monotonic() + pause
+                    logger.error(
+                        "imports_paused",
+                        extra={
+                            "structured": {
+                                "seconds": pause,
+                                "error": f"{type(exc).__name__}: {exc}"[:300],
+                            }
+                        },
+                    )
+            send_notifications(settings)
         except psycopg.OperationalError as exc:
             logger.error("database_unavailable", extra={"structured": {"error": str(exc)[:300]}})
+        if busy:
+            continue
         if args.once:
             return
         stop.wait(args.poll_seconds)
