@@ -27,7 +27,7 @@ def main() -> None:
         raise FileNotFoundError(f"Labeled CSV not found: {args.csv}")
 
     human_labels, total_rows, unlabeled_rows, invalid_rows = load_human_labels(args.csv)
-    settings = get_settings()
+    settings = get_settings().as_role("worker")
     model = args.model or settings.llm_model
 
     print(f"Loaded CSV      : {args.csv}")

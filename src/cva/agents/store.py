@@ -17,6 +17,7 @@ def save_investigation(
     period_month: date | None,
     state: dict[str, Any],
     alert_id: int | None = None,
+    commit: bool = True,
 ) -> int:
     """Save final investigation state and return investigation_id."""
     writer_out = state.get("writer_output") or {}
@@ -48,5 +49,6 @@ def save_investigation(
             ),
         )
         inv_id = int(cur.fetchone()["investigation_id"])
-    conn.commit()
+    if commit:
+        conn.commit()
     return inv_id

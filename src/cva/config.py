@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
+from urllib.parse import quote
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DbRole = Literal["api", "worker", "mcp"]
 
 
 class Settings(BaseSettings):
@@ -29,7 +33,11 @@ class Settings(BaseSettings):
     postgres_port: int = 5433
     postgres_db: str = "consumer_voice"
     postgres_user: str = "cva_user"
-    postgres_password: str = "cva_local_dev_password"
+    postgres_password: str = ""
+    # Limited logins used at runtime. The postgres_user above is only for migrations and admin.
+    api_db_password: str = ""
+    worker_db_password: str = ""
+    mcp_db_password: str = ""
 
     # Product selection (Phase 1)
     target_product_count: int = Field(default=30, ge=1, le=500)
@@ -46,6 +54,8 @@ class Settings(BaseSettings):
     embedding_dim: int = 768
     gemini_api_key: str = ""
     openai_api_key: str = ""
+    # Hard stop on estimated paid-rate spend per UTC day, across every AI feature
+    llm_daily_budget_usd: float = Field(default=1.0, ge=0.0)
 
     # openFDA (Phase 5)
     openfda_api_key: str = ""
@@ -55,6 +65,8 @@ class Settings(BaseSettings):
     alert_min_relative_rise: float = Field(default=0.50, ge=0.0)
     alert_min_share_delta: float = Field(default=0.05, ge=0.0)
     alert_baseline_months: int = Field(default=3, ge=1)
+    alert_safety_min_count: int = Field(default=1, ge=1)
+    alert_min_tag_coverage: float = Field(default=0.95, ge=0.0, le=1.0)
 
     # API / Auth / UI (Phase 8)
     api_base_url: str = "http://localhost:8000"
@@ -65,12 +77,28 @@ class Settings(BaseSettings):
     approver_email: str = "approver@example.com"
     approver_password: str = ""
 
+    def as_role(self, role: DbRole) -> Settings:
+        """Return settings that connect as a limited database role (cva_api, cva_worker, cva_mcp)."""
+        password = getattr(self, f"{role}_db_password")
+        if not password:
+            raise RuntimeError(
+                f"{role.upper()}_DB_PASSWORD is not set. "
+                "Run scripts/setup_env.py, then scripts/migrate.py."
+            )
+        return self.model_copy(
+            update={"postgres_user": f"cva_{role}", "postgres_password": password}
+        )
+
     @property
-    def sqlalchemy_url(self) -> str:
+    def _db_location(self) -> str:
         return (
-            f"postgresql+psycopg://{self.postgres_user}:{self.postgres_password}"
+            f"{quote(self.postgres_user, safe='')}:{quote(self.postgres_password, safe='')}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
         )
+
+    @property
+    def sqlalchemy_url(self) -> str:
+        return f"postgresql+psycopg://{self._db_location}"
 
     @property
     def reviews_path(self) -> Path:
@@ -82,10 +110,7 @@ class Settings(BaseSettings):
 
     @property
     def database_url(self) -> str:
-        return (
-            f"postgresql://{self.postgres_user}:{self.postgres_password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
+        return f"postgresql://{self._db_location}"
 
 
 def get_settings() -> Settings:

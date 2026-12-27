@@ -13,7 +13,7 @@ from cva.automation.replay import (
     replay_month,
 )
 from cva.config import get_settings
-from cva.db import apply_schema, get_conn
+from cva.db import get_conn
 from cva.detection.engine import DetectionConfig
 
 
@@ -34,12 +34,9 @@ def main() -> None:
     parser.add_argument("--interval-seconds", type=int, default=1)
     args = parser.parse_args()
 
-    settings = get_settings()
+    settings = get_settings().as_role("worker")
     months = iter_months(date.fromisoformat(args.start_month), date.fromisoformat(args.end_month))
     print(f"Historical replay (data ends Sep 2023): {len(months)} months ({months[0]} -> {months[-1]})")
-
-    with get_conn(settings) as conn:
-        apply_schema(conn)
 
     if args.scheduled:
         done: list[ReplayMonthResult] = []

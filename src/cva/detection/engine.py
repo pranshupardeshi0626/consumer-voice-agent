@@ -12,7 +12,11 @@ from psycopg.types.json import Jsonb
 from cva.config import Settings
 from cva.tagging.pipeline import PROMPT_VERSION
 
-RULE_VERSION = "r1.0"
+# r1.1: baselines need fully tagged months; single safety reports alert for human review.
+RULE_VERSION = "r1.1"
+SAFETY_TYPE = "safety_illness"
+# Tagging targets 1-3 star reviews, so coverage is measured against those only.
+TAGGING_MAX_RATING = 3.0
 
 
 @dataclass(frozen=True)
@@ -22,6 +26,8 @@ class DetectionConfig:
     min_share_delta: float = 0.05
     baseline_months: int = 3
     rule_version: str = RULE_VERSION
+    safety_min_count: int = 1
+    min_tag_coverage: float = 0.95
 
     @classmethod
     def from_settings(cls, settings: Settings) -> DetectionConfig:
@@ -30,6 +36,8 @@ class DetectionConfig:
             min_relative_rise=settings.alert_min_relative_rise,
             min_share_delta=settings.alert_min_share_delta,
             baseline_months=settings.alert_baseline_months,
+            safety_min_count=settings.alert_safety_min_count,
+            min_tag_coverage=settings.alert_min_tag_coverage,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -39,6 +47,8 @@ class DetectionConfig:
             "min_share_delta": self.min_share_delta,
             "baseline_months": self.baseline_months,
             "rule_version": self.rule_version,
+            "safety_min_count": self.safety_min_count,
+            "min_tag_coverage": self.min_tag_coverage,
         }
 
 
@@ -56,6 +66,8 @@ class MonthlyMetricRow:
     baseline_avg_share: float
     relative_rise: float | None
     share_delta: float
+    # False when this month or any baseline month is under-tagged (its zeros are not real zeros)
+    baseline_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -82,6 +94,7 @@ class DetectionSummary:
     alerts_triggered: int = 0
     alerts_inserted: int = 0
     alerts_deduplicated: int = 0
+    metrics_incomplete_baseline: int = 0
 
 
 def shift_month(d: date, delta_months: int) -> date:
@@ -96,10 +109,12 @@ def classify_alert_severity(
     complaint_type: str,
     complaint_count: int,
     relative_rise: float | None,
+    safety_critical_count: int = 5,
 ) -> str:
     """Deterministic severity rating for raised alerts."""
-    if complaint_type == "safety_illness":
-        return "critical"
+    if complaint_type == SAFETY_TYPE:
+        # Isolated reports are "high" (review needed); a cluster is "critical".
+        return "critical" if complaint_count >= safety_critical_count else "high"
     if complaint_count >= 10 or (relative_rise is not None and relative_rise >= 1.5):
         return "high"
     return "warning"
@@ -110,15 +125,21 @@ def compute_monthly_metrics(
     totals_by_product_month: dict[tuple[str, date], tuple[int, int]],
     counts_by_key: dict[tuple[str, date, str], int],
     baseline_months: int = 3,
+    coverage_by_product_month: dict[tuple[str, date], float] | None = None,
+    min_tag_coverage: float = 0.95,
 ) -> list[MonthlyMetricRow]:
     """Compute monthly complaint counts, shares, and calendar-month trailing baselines.
 
     Missing calendar months in the trailing baseline window are explicitly treated as 0
     (avoiding the classic SQL LAG bug that skips zero-complaint months).
+
+    coverage_by_product_month is the tagged fraction of reviews eligible for tagging. Months
+    absent from it had nothing to tag and count as covered.
     """
     if baseline_months < 1:
         raise ValueError("baseline_months must be >= 1")
 
+    coverage = coverage_by_product_month or {}
     rows: list[MonthlyMetricRow] = []
     for (asin, period_month, complaint_type), count in sorted(counts_by_key.items()):
         if complaint_type == "no_complaint" or count <= 0:
@@ -145,6 +166,10 @@ def compute_monthly_metrics(
         base_avg_share = sum(prev_shares) / baseline_months
         relative_rise = ((count - base_avg_count) / base_avg_count) if base_avg_count > 0 else None
         share_delta = share - base_avg_share
+        baseline_complete = all(
+            coverage.get((asin, shift_month(period_month, -k)), 1.0) >= min_tag_coverage
+            for k in range(baseline_months + 1)
+        )
 
         rows.append(
             MonthlyMetricRow(
@@ -160,6 +185,7 @@ def compute_monthly_metrics(
                 baseline_avg_share=round(base_avg_share, 6),
                 relative_rise=round(relative_rise, 4) if relative_rise is not None else None,
                 share_delta=round(share_delta, 6),
+                baseline_complete=baseline_complete,
             )
         )
     return rows
@@ -176,15 +202,22 @@ def evaluate_alerts(
     for m in metrics:
         if target_month is not None and m.period_month != target_month:
             continue
-        if m.complaint_count < config.min_count:
-            continue
-        if m.share_delta < config.min_share_delta:
-            continue
-        # If baseline is zero, meeting min_count + min_share_delta flags a new-onset spike.
-        if m.baseline_avg_count > 0 and (
-            m.relative_rise is None or m.relative_rise < config.min_relative_rise
-        ):
-            continue
+        if m.complaint_type == SAFETY_TYPE:
+            # Possible harm is never averaged away: no baseline, share, or rise test applies.
+            if m.complaint_count < config.safety_min_count:
+                continue
+        else:
+            if not m.baseline_complete:
+                continue
+            if m.complaint_count < config.min_count:
+                continue
+            if m.share_delta < config.min_share_delta:
+                continue
+            # If baseline is zero, meeting min_count + min_share_delta flags a new-onset spike.
+            if m.baseline_avg_count > 0 and (
+                m.relative_rise is None or m.relative_rise < config.min_relative_rise
+            ):
+                continue
 
         alerts.append(
             AlertCandidate(
@@ -196,6 +229,7 @@ def evaluate_alerts(
                     complaint_type=m.complaint_type,
                     complaint_count=m.complaint_count,
                     relative_rise=m.relative_rise,
+                    safety_critical_count=config.min_count,
                 ),
                 complaint_count=m.complaint_count,
                 total_reviews=m.total_reviews,
@@ -278,6 +312,34 @@ def load_counts_from_db(
     return totals, counts
 
 
+def load_tag_coverage(
+    conn: psycopg.Connection,
+    *,
+    model: str,
+    prompt_version: str = PROMPT_VERSION,
+) -> dict[tuple[str, date], float]:
+    """Return the tagged fraction of 1-3 star reviews per product and month."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT r.parent_asin, r.review_month,
+                   COUNT(t.review_id)::float / COUNT(*) AS coverage
+            FROM reviews r
+            LEFT JOIN review_tags t
+              ON t.review_id = r.review_id
+             AND t.prompt_version = %s
+             AND t.model = %s
+            WHERE r.rating <= %s
+            GROUP BY r.parent_asin, r.review_month
+            """,
+            (prompt_version, model, TAGGING_MAX_RATING),
+        )
+        return {
+            (row["parent_asin"], row["review_month"]): float(row["coverage"])
+            for row in cur.fetchall()
+        }
+
+
 def run_detection(
     conn: psycopg.Connection,
     *,
@@ -298,12 +360,17 @@ def run_detection(
         totals_by_product_month=totals,
         counts_by_key=counts,
         baseline_months=config.baseline_months,
+        coverage_by_product_month=load_tag_coverage(
+            conn, model=model, prompt_version=prompt_version
+        ),
+        min_tag_coverage=config.min_tag_coverage,
     )
     alerts = evaluate_alerts(metrics, config, target_month=target_month)
 
     summary = DetectionSummary(
         metrics_computed=len(metrics),
         alerts_triggered=len(alerts),
+        metrics_incomplete_baseline=sum(not m.baseline_complete for m in metrics),
     )
 
     with conn.cursor() as cur:
@@ -314,8 +381,8 @@ def run_detection(
                     parent_asin, period_month, complaint_type, prompt_version, model,
                     total_reviews, tagged_reviews, complaint_count, complaint_share,
                     baseline_months, baseline_avg_count, baseline_avg_share,
-                    relative_rise, share_delta
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    relative_rise, share_delta, baseline_complete
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (parent_asin, period_month, complaint_type, prompt_version, model)
                 DO UPDATE SET
                     total_reviews = EXCLUDED.total_reviews,
@@ -327,6 +394,7 @@ def run_detection(
                     baseline_avg_share = EXCLUDED.baseline_avg_share,
                     relative_rise = EXCLUDED.relative_rise,
                     share_delta = EXCLUDED.share_delta,
+                    baseline_complete = EXCLUDED.baseline_complete,
                     computed_at = NOW()
                 """,
                 (
@@ -344,6 +412,7 @@ def run_detection(
                     m.baseline_avg_share,
                     m.relative_rise,
                     m.share_delta,
+                    m.baseline_complete,
                 ),
             )
             summary.metrics_upserted += 1

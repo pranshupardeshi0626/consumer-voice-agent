@@ -182,3 +182,34 @@ def test_match_recall_ignores_ingredient_processing_words_like_dried() -> None:
     )
     assert m.match_level == "contextual_only"
     assert m.applies_to_product is False
+
+
+def _upc_match(code_info: str) -> str:
+    return match_recall_to_product(
+        product_title="Slim Jim",
+        product_brand="Conagra",
+        product_upc="012345678905",
+        recall={"recall_number": "F-1", "code_info": code_info},
+    ).match_level
+
+
+def test_upc_match_never_joins_unrelated_numbers() -> None:
+    # The digits run together as ...012345678905, but no such UPC is printed here
+    assert _upc_match("Lot 99012345, best by 678905") == "contextual_only"
+    assert _upc_match("Case 7012345678905123") == "contextual_only"
+
+
+def test_upc_match_accepts_common_formats() -> None:
+    for text in ("UPC 0 12345 67890 5", "UPC: 12345678905;", "GTIN 00012345678905", "2 0-12345-67890-5"):
+        assert _upc_match(text) == "exact_upc", text
+
+
+def test_fetch_openfda_recalls_reads_every_page() -> None:
+    pages = []
+    for size in (2, 1):
+        resp = MagicMock(status_code=200, ok=True)
+        resp.json.return_value = {"results": [{"recall_number": "F"}] * size}
+        pages.append(resp)
+    with patch("cva.rag.openfda.requests.get", side_effect=pages) as mock_get:
+        assert len(fetch_openfda_recalls("Conagra", page_size=2)) == 3
+    assert mock_get.call_args_list[1].kwargs["params"]["skip"] == "2"

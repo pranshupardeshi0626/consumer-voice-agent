@@ -18,10 +18,11 @@ from psycopg.types.json import Jsonb
 
 from cva.config import Settings
 from cva.db import get_conn
-from cva.detection.engine import DetectionConfig, run_detection, shift_month
+from cva.detection.engine import RULE_VERSION, DetectionConfig, run_detection, shift_month
 from cva.tagging.pipeline import PROMPT_VERSION
 
-BRIEF_VERSION = "b1.0"
+# b1.1: counts only alerts raised by the current detection rules.
+BRIEF_VERSION = "b1.1"
 T = TypeVar("T")
 
 
@@ -135,6 +136,7 @@ def generate_weekly_brief(
     week_end: date,
     period_month: date,
     brief_version: str = BRIEF_VERSION,
+    rule_version: str = RULE_VERSION,
 ) -> tuple[int | None, bool]:
     """Build and idempotently insert a factual weekly brief from real DB rows only.
 
@@ -175,10 +177,10 @@ def generate_weekly_brief(
             """
             SELECT alert_id, parent_asin, complaint_type, alert_severity, complaint_count
             FROM alerts
-            WHERE period_month = %s
-            ORDER BY alert_severity DESC, complaint_count DESC
+            WHERE period_month = %s AND rule_version = %s
+            ORDER BY complaint_count DESC
             """,
-            (period_month,),
+            (period_month, rule_version),
         )
         month_alerts = list(cur.fetchall())
 
@@ -280,6 +282,7 @@ def replay_month(
                 week_start=w_start,
                 week_end=w_end,
                 period_month=period_month,
+                rule_version=config.rule_version,
             )
             if created:
                 briefs_created += 1

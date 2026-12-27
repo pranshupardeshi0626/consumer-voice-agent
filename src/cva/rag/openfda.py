@@ -23,6 +23,8 @@ OPENFDA_ENFORCEMENT_URL = "https://api.fda.gov/food/enforcement.json"
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _NON_DIGIT_RE = re.compile(r"\D+")
+# Digit runs joined by single spaces or hyphens, e.g. "0-12345-67890-5"
+_DIGIT_GROUP_RE = re.compile(r"\d+(?:[ \-]\d+)*")
 
 # Generic grocery words excluded from product-title matching to avoid false positives
 _STOP_WORDS = {
@@ -69,6 +71,25 @@ def _tokenize_distinctive(text: str | None) -> set[str]:
     return {tok for tok in cleaned.split() if len(tok) >= 3 and tok not in _STOP_WORDS and not tok.isdigit()}
 
 
+def _contains_upc(text: str, upc: str) -> bool:
+    """True if text holds this UPC as a complete number, ignoring leading zeros.
+
+    Matches only on digit-run boundaries, so unrelated numbers never merge into a UPC.
+    """
+    target = upc.lstrip("0")
+    for group in _DIGIT_GROUP_RE.findall(text):
+        runs = re.split(r"[ \-]", group)
+        for start in range(len(runs)):
+            joined = ""
+            for run in runs[start:]:
+                joined += run
+                if len(joined) > 14:
+                    break
+                if len(joined) >= 10 and joined.lstrip("0") == target:
+                    return True
+    return False
+
+
 def match_recall_to_product(
     *,
     product_title: str,
@@ -96,20 +117,15 @@ def match_recall_to_product(
     # 1. Highest confidence: exact UPC match in code_info or product_description
     if product_upc:
         norm_upc = _NON_DIGIT_RE.sub("", product_upc)
-        # Compare both raw digits and stripped-leading-zero (UPC-A 12 vs GTIN-13/14)
-        upc_variants = {norm_upc}
-        if len(norm_upc) > 10:
-            upc_variants.add(norm_upc.lstrip("0"))
-        code_digits = _NON_DIGIT_RE.sub("", code_info)
-        desc_digits = _NON_DIGIT_RE.sub("", prod_desc)
-        for cand in upc_variants:
-            if len(cand) >= 10 and (cand in code_digits or cand in desc_digits):
-                return RecallMatch(
-                    recall_number=recall_number,
-                    match_level="exact_upc",
-                    applies_to_product=True,
-                    match_reason=f"UPC {cand} found verbatim in openFDA code_info/description",
-                )
+        if len(norm_upc) >= 10 and (
+            _contains_upc(code_info, norm_upc) or _contains_upc(prod_desc, norm_upc)
+        ):
+            return RecallMatch(
+                recall_number=recall_number,
+                match_level="exact_upc",
+                applies_to_product=True,
+                match_reason=f"UPC {norm_upc} found verbatim in openFDA code_info/description",
+            )
 
     # 2. Strong brand + distinctive product-title overlap
     brand_tokens = _tokenize_distinctive(product_brand)
@@ -149,10 +165,38 @@ def fetch_openfda_recalls(
     query: str,
     *,
     api_key: str = "",
-    limit: int = 10,
+    max_records: int = 1000,
+    page_size: int = 100,
     timeout_seconds: float = 15.0,
 ) -> list[dict[str, Any]]:
-    """Query the live openFDA food enforcement API. Returns [] cleanly on 404 (no matches)."""
+    """Fetch every matching openFDA food recall, page by page. Returns [] when none match.
+
+    Raises instead of silently dropping recalls when a query exceeds max_records.
+    """
+    records: list[dict[str, Any]] = []
+    while True:
+        page = _fetch_openfda_page(
+            query,
+            api_key=api_key,
+            limit=page_size,
+            skip=len(records),
+            timeout_seconds=timeout_seconds,
+        )
+        records.extend(page)
+        if len(page) < page_size:
+            return records
+        if len(records) >= max_records:
+            raise RuntimeError(f"openFDA returned over {max_records} recalls for query={query!r}")
+
+
+def _fetch_openfda_page(
+    query: str,
+    *,
+    api_key: str,
+    limit: int,
+    skip: int,
+    timeout_seconds: float,
+) -> list[dict[str, Any]]:
     clean_q = re.sub(r'["\\]', "", query).strip()
     if not clean_q:
         return []
@@ -162,6 +206,8 @@ def fetch_openfda_recalls(
         "limit": str(max(1, min(limit, 100))),
         "sort": "recall_initiation_date:desc",
     }
+    if skip:
+        params["skip"] = str(skip)
     if api_key:
         params["api_key"] = api_key
 
@@ -220,6 +266,14 @@ def upsert_recalls_and_links(
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (recall_number) DO UPDATE SET
                     status = EXCLUDED.status,
+                    classification = EXCLUDED.classification,
+                    recalling_firm = EXCLUDED.recalling_firm,
+                    product_description = EXCLUDED.product_description,
+                    reason_for_recall = EXCLUDED.reason_for_recall,
+                    code_info = EXCLUDED.code_info,
+                    distribution_pattern = EXCLUDED.distribution_pattern,
+                    recall_initiation_date = EXCLUDED.recall_initiation_date,
+                    report_date = EXCLUDED.report_date,
                     raw_json = EXCLUDED.raw_json,
                     fetched_at = NOW()
                 """,

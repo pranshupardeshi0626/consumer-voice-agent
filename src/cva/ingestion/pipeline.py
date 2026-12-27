@@ -23,7 +23,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from cva.config import Settings
-from cva.db import apply_schema, get_conn
+from cva.db import get_conn
 from cva.ingestion.cleaning import (
     clean_text,
     extract_brand,
@@ -561,8 +561,7 @@ def run_ingestion(
     ordered_products = [products_map[pa] for pa in summary.selected_asins if pa in products_map]
 
     if not dry_run:
-        with get_conn(settings) as conn:
-            apply_schema(conn)
+        with get_conn(settings.as_role("worker")) as conn:
             p_count, r_count = upsert_to_postgres(
                 conn,
                 ordered_products,

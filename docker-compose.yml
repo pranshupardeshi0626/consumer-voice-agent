@@ -1,3 +1,20 @@
+# Each service receives only the secrets it needs. Ports are open to this computer only.
+x-app: &app
+  image: cva-app:local
+  restart: unless-stopped
+
+x-db: &db
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_DB: ${POSTGRES_DB:-consumer_voice}
+
+x-ai: &ai
+  LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
+  LLM_MODEL: ${LLM_MODEL:-gemini-3.5-flash-lite}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+  LLM_DAILY_BUDGET_USD: ${LLM_DAILY_BUDGET_USD:-1.0}
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -6,65 +23,84 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-consumer_voice}
       POSTGRES_USER: ${POSTGRES_USER:-cva_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cva_local_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "${POSTGRES_PORT:-5433}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - cva_pgdata:/var/lib/postgresql/data
-      - ./sql/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cva_user} -d ${POSTGRES_DB:-consumer_voice}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-cva_user} -d ${POSTGRES_DB:-consumer_voice}"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: cva-app:local
-    container_name: cva-api
-    restart: unless-stopped
+  # Runs once per deployment. The only service that gets the admin login.
+  migrate:
+    <<: *app
+    build: .
+    container_name: cva-migrate
+    restart: "no"
     depends_on:
       postgres:
         condition: service_healthy
-    env_file:
-      - .env
     environment:
-      # Override host/port for Docker internal networking (container-to-container)
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
+      <<: *db
+      POSTGRES_USER: ${POSTGRES_USER:-cva_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?Run scripts/setup_env.py}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?Run scripts/setup_env.py}
+      MCP_DB_PASSWORD: ${MCP_DB_PASSWORD:?Run scripts/setup_env.py}
+    command: ["python", "scripts/migrate.py"]
+
+  api:
+    <<: *app
+    container_name: cva-api
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: [*db, *ai]
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?Run scripts/setup_env.py}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
       # Read-only mount so /api/quality reflects real local labeling_sample.csv status
       - ./data/eval:/app/data/eval:ro
-    command: ["uvicorn", "cva.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
-        ]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 10s
 
+  # Runs queued investigations. The only long-running service with AI keys.
+  worker:
+    <<: *app
+    container_name: cva-worker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: [*db, *ai]
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?Run scripts/setup_env.py}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    command: ["python", "scripts/run_worker.py"]
+    # Time to finish the current investigation before a restart
+    stop_grace_period: 2m
+
   ui:
-    image: cva-app:local
+    <<: *app
     container_name: cva-ui
-    restart: unless-stopped
     depends_on:
       api:
         condition: service_healthy
-    # Architectural boundary enforced at container level: UI receives NO database credentials.
     environment:
       API_BASE_URL: http://api:8000
     ports:
-      - "${UI_PORT:-8502}:8501"
+      - "127.0.0.1:${UI_PORT:-8502}:8501"
     command:
       [
         "streamlit",
@@ -75,30 +111,41 @@ services:
         "--server.headless=true",
       ]
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)",
-        ]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 15s
 
+  # Public access: set DOMAIN, then start with --profile https. Certificates are automatic.
+  https:
+    image: caddy:2-alpine
+    container_name: cva-https
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      ui:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
   replay:
-    image: cva-app:local
+    <<: *app
     container_name: cva-replay
     profiles: ["replay"]
+    restart: "no"
     depends_on:
-      postgres:
-        condition: service_healthy
-    env_file:
-      - .env
+      migrate:
+        condition: service_completed_successfully
     environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
+      <<: [*db, *ai]
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?Run scripts/setup_env.py}
     command:
       [
         "python",
@@ -114,3 +161,4 @@ services:
 
 volumes:
   cva_pgdata:
+  caddy_data:

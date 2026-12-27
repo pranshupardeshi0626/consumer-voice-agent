@@ -105,7 +105,9 @@ class GeminiLLMProvider:
                 usage_meta = getattr(response, "usage_metadata", None)
                 usage = TokenUsage(
                     input_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
-                    output_tokens=int(getattr(usage_meta, "candidates_token_count", 0) or 0),
+                    # Thinking tokens are billed as output but reported separately
+                    output_tokens=int(getattr(usage_meta, "candidates_token_count", 0) or 0)
+                    + int(getattr(usage_meta, "thoughts_token_count", 0) or 0),
                 )
                 return raw, usage
             except Exception as exc:  # noqa: BLE001 - wrap varied SDK/transport exceptions for retry

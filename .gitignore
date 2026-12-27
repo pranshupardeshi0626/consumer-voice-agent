@@ -30,3 +30,6 @@ Thumbs.db
 # Logs / DB volumes
 *.log
 pgdata/
+
+# Database backups (contain account data)
+backups/

@@ -5,9 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-import threading
-import time
-from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -15,8 +12,12 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
 
 from cva.config import get_settings
+from cva.models import User
+from cva.sa_db import get_db_session
 
 Role = Literal["viewer", "approver"]
 
@@ -74,89 +75,101 @@ def validate_jwt_secret(secret: str) -> None:
         raise RuntimeError("JWT_SECRET contains a placeholder word; generate a random hex secret.")
 
 
-class LoginRateLimiter:
-    """Simple thread-safe sliding-window rate limiter for failed login attempts."""
+LOGIN_WINDOW_SECONDS = 300
+MAX_FAILURES_PER_EMAIL = 5
+# Higher, because everyone using the web UI shares its address
+MAX_FAILURES_PER_IP = 50
 
-    def __init__(self, *, max_attempts: int = 5, window_seconds: float = 60.0) -> None:
-        self.max_attempts = max_attempts
-        self.window_seconds = window_seconds
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
-        self._lock = threading.Lock()
-
-    def _prune(self, key: str, now: float) -> deque[float]:
-        q = self._failures[key]
-        cutoff = now - self.window_seconds
-        while q and q[0] < cutoff:
-            q.popleft()
-        return q
-
-    def check_allowed(self, key: str) -> None:
-        with self._lock:
-            q = self._prune(key, time.monotonic())
-            if len(q) >= self.max_attempts:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Too many failed login attempts. Please wait and try again.",
-                )
-
-    def record_failure(self, key: str) -> None:
-        with self._lock:
-            q = self._prune(key, time.monotonic())
-            q.append(time.monotonic())
-
-    def reset(self, key: str) -> None:
-        with self._lock:
-            self._failures.pop(key, None)
+# Checked for unknown emails, so response time does not reveal which accounts exist
+_DUMMY_HASH = hash_password(secrets.token_hex(16))
 
 
-def create_access_token(user: CurrentUser, *, secret: str, expire_minutes: int = 480) -> str:
+def authenticate(db: Session, *, email: str, password: str, ip: str) -> User:
+    """Verify a login. Limits are stored in PostgreSQL, so restarts and extra servers share them."""
+    email = email.strip().lower()
+    # One attempt at a time per email, so parallel guesses cannot slip past the limit
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"login:{email}"))))
+    counts = db.execute(
+        text(
+            "SELECT count(*) FILTER (WHERE email = :email) AS by_email,"
+            " count(*) FILTER (WHERE ip = :ip) AS by_ip FROM login_failures"
+            " WHERE (email = :email OR ip = :ip)"
+            " AND failed_at > NOW() - make_interval(secs => :window)"
+        ),
+        {"email": email, "ip": ip, "window": LOGIN_WINDOW_SECONDS},
+    ).one()
+    if counts.by_email >= MAX_FAILURES_PER_EMAIL or counts.by_ip >= MAX_FAILURES_PER_IP:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please wait a few minutes and try again.",
+        )
+
+    user = db.scalar(select(User).where(func.lower(User.email) == email))
+    valid = verify_password(password, user.password_hash if user else _DUMMY_HASH)
+    if user is None or not valid or not user.is_active:
+        db.execute(
+            text("INSERT INTO login_failures (email, ip) VALUES (:email, :ip)"),
+            {"email": email, "ip": ip},
+        )
+        db.execute(text("DELETE FROM login_failures WHERE failed_at < NOW() - INTERVAL '1 day'"))
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+    db.execute(text("DELETE FROM login_failures WHERE email = :email"), {"email": email})
+    db.commit()
+    return user
+
+
+def create_access_token(
+    user_id: int, *, token_version: int, secret: str, expire_minutes: int = 480
+) -> str:
+    """Issue a token that proves identity only. Role and status are read from the database."""
     validate_jwt_secret(secret)
     now = datetime.now(UTC)
     payload = {
-        "sub": str(user.user_id),
-        "email": user.email,
-        "name": user.display_name,
-        "role": user.role,
+        "sub": str(user_id),
+        "ver": token_version,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=expire_minutes)).timestamp()),
     }
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def decode_access_token(token: str, *, secret: str) -> CurrentUser:
-    try:
-        payload = jwt.decode(token, secret, algorithms=["HS256"])
-        role = payload.get("role")
-        if role not in ("viewer", "approver"):
-            raise ValueError("Invalid role in token")
-        return CurrentUser(
-            user_id=int(payload["sub"]),
-            email=str(payload["email"]),
-            display_name=str(payload["name"]),
-            role=role,
-        )
-    except (jwt.PyJWTError, KeyError, ValueError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired authentication token.",
-        ) from exc
-
-
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    db: Session = Depends(get_db_session),
 ) -> CurrentUser:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
         )
-    settings = get_settings()
-    if not settings.jwt_secret:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server JWT_SECRET is not configured.",
+    secret = get_settings().jwt_secret
+    validate_jwt_secret(secret)
+    invalid = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired authentication token.",
+    )
+    try:
+        payload = jwt.decode(
+            credentials.credentials,
+            secret,
+            algorithms=["HS256"],
+            options={"require": ["exp", "sub"]},
         )
-    return decode_access_token(credentials.credentials, secret=settings.jwt_secret)
+        user_id, version = int(payload["sub"]), int(payload["ver"])
+    except (jwt.PyJWTError, KeyError, TypeError, ValueError) as exc:
+        raise invalid from exc
+    # Read on every request, so disabling or demoting someone takes effect immediately
+    user = db.get(User, user_id)
+    if user is None or not user.is_active or user.token_version != version:
+        raise invalid
+    return CurrentUser(
+        user_id=user.user_id, email=user.email, display_name=user.display_name, role=user.role
+    )
 
 
 def require_approver(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:

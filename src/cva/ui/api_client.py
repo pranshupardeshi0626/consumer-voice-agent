@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+PAGE_LIMIT = 500  # The most the API returns at once
+
 
 class APIError(RuntimeError):
     def __init__(self, status_code: int, detail: str) -> None:
@@ -29,8 +31,13 @@ class ControlTowerClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         url = f"{self.base_url}{path}"
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.request(method, url, headers=self._headers(), **kwargs)
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.request(method, url, headers=self._headers(), **kwargs)
+        except httpx.ReadTimeout as exc:
+            raise APIError(
+                504, "The server is still working. Check for the result before trying again."
+            ) from exc
         if resp.status_code >= 400:
             try:
                 detail = str(resp.json().get("detail", resp.text))
@@ -60,7 +67,7 @@ class ControlTowerClient:
         severity: str | None = None,
         hide_cold_start: bool = False,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {"limit": PAGE_LIMIT}
         if status:
             params["status"] = status
         if severity:
@@ -72,8 +79,11 @@ class ControlTowerClient:
     def investigate_alert(self, alert_id: int) -> dict[str, Any]:
         return self._request("POST", f"/api/alerts/{alert_id}/investigate")
 
+    def get_job(self, job_id: int) -> dict[str, Any]:
+        return self._request("GET", f"/api/jobs/{job_id}")
+
     def list_investigations(self) -> dict[str, Any]:
-        return self._request("GET", "/api/investigations")
+        return self._request("GET", "/api/investigations", params={"limit": PAGE_LIMIT})
 
     def get_investigation(self, investigation_id: int) -> dict[str, Any]:
         return self._request("GET", f"/api/investigations/{investigation_id}")
@@ -87,35 +97,17 @@ class ControlTowerClient:
             json={"decision": decision, "comment": comment},
         )
 
-    def create_ticket(
-        self,
-        *,
-        approval_id: int,
-        title: str,
-        body: str,
-        priority: str,
-        cited_sources: list[str],
-    ) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            "/api/tickets",
-            json={
-                "approval_id": approval_id,
-                "title": title,
-                "body": body,
-                "priority": priority,
-                "cited_sources": cited_sources,
-            },
-        )
+    def create_ticket(self, *, approval_id: int) -> dict[str, Any]:
+        return self._request("POST", "/api/tickets", json={"approval_id": approval_id})
 
     def list_tickets(self) -> dict[str, Any]:
-        return self._request("GET", "/api/tickets")
+        return self._request("GET", "/api/tickets", params={"limit": PAGE_LIMIT})
 
     def list_approvals(self) -> dict[str, Any]:
-        return self._request("GET", "/api/approvals")
+        return self._request("GET", "/api/approvals", params={"limit": PAGE_LIMIT})
 
     def list_briefs(self) -> dict[str, Any]:
-        return self._request("GET", "/api/briefs")
+        return self._request("GET", "/api/briefs", params={"limit": PAGE_LIMIT})
 
     def get_quality(self) -> dict[str, Any]:
         return self._request("GET", "/api/quality")

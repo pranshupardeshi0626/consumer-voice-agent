@@ -5,25 +5,58 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://ci:ci@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.13"
+      - name: Install exactly what uv.lock lists
+        run: uv sync --locked --extra dev
+      - run: uv run --no-sync ruff check src tests scripts migrations
+      - run: uv run --no-sync pytest -v
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Check locked dependencies for known vulnerabilities
+        run: |
+          uv export --locked --no-dev --no-emit-project --format requirements-txt > requirements.txt
+          # CVE-2026-137940: pillow, installed by streamlit. No fixed release as of 2026-12-28.
+          # Remove this exception once one exists.
+          uvx pip-audit --disable-pip --require-hashes -r requirements.txt --ignore-vuln CVE-2026-137940
 
-      - name: Install package and dev dependencies
-        run: uv pip install --system -e ".[dev]"
-
-      - name: Run Ruff lint
-        run: ruff check src tests scripts
-
-      - name: Run pytest suite
-        run: pytest -v
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the whole stack and wait until it is healthy
+        run: |
+          cp .env.example .env
+          sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci-only/' .env
+          sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env
+          sed -i 's/^\(API\|WORKER\|MCP\)_DB_PASSWORD=.*/\1_DB_PASSWORD=ci-only/' .env
+          docker compose build migrate
+          docker compose up -d
+          timeout 120 bash -c 'until curl -sf localhost:8000/health && curl -sf localhost:8502/_stcore/health; do sleep 2; done'
+      - if: failure()
+        run: docker compose logs

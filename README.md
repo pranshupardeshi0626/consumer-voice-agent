@@ -28,6 +28,9 @@ flowchart LR
     LG --> PG
     PG --> MCP["MCP Server (4 tools, gated create_ticket)"]
     PG --> API["FastAPI + SQLAlchemy + Auth/RBAC"]
+    API -->|queues jobs| PG
+    PG --> WRK["Investigation Worker"]
+    WRK --> LG
     MCP --> API
     API --> UI["Native Streamlit + Plotly UI (API-only)"]
     USER["Human (viewer / approver)"] --> UI
@@ -51,15 +54,15 @@ flowchart LR
 
 ### 2. Configure Environment
 ```powershell
-uv venv .venv
-uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+uv sync --locked --extra dev
 Copy-Item .env.example .env
 # Edit .env: set GEMINI_API_KEY (or OPENAI_API_KEY), random USER_HASH_SALT,
 # strong random JWT_SECRET (>= 32 chars, no placeholder words),
-# VIEWER_PASSWORD, and APPROVER_PASSWORD.
+# VIEWER_PASSWORD, APPROVER_PASSWORD, and POSTGRES_PASSWORD (first start only).
+.venv\Scripts\python.exe scripts/setup_env.py   # adds the limited database passwords
 ```
 
-### 3. Start Full Stack (`postgres`, `api`, `ui`)
+### 3. Start Full Stack (`postgres`, `migrate`, `api`, `worker`, `ui`)
 ```powershell
 docker compose up -d --build --wait
 .venv\Scripts\python.exe scripts/seed_users.py
@@ -67,6 +70,8 @@ docker compose up -d --build --wait
 * **Streamlit Control Tower UI:** `http://localhost:8502` *(override with `UI_PORT`)*
 * **FastAPI Docs:** `http://localhost:8000/docs`
 * **PostgreSQL + pgvector:** `localhost:5433` *(override with `POSTGRES_PORT`; avoids conflicts with local Postgres on `5432`)*
+
+All ports are open to this computer only. For public access, point a domain at the server, set `DOMAIN` in `.env`, and run `docker compose --profile https up -d --build --wait`. Caddy then serves the UI over HTTPS with automatic certificates.
 
 *(Optional replay container: `docker compose --profile replay up replay`.)*
 
@@ -96,8 +101,14 @@ docker compose up -d --build --wait
 # Phase 9: Run idempotent APScheduler historical replay
 .venv\Scripts\python.exe scripts/run_replay.py --start-month 2023-01-01 --end-month 2023-09-01 --scheduled --interval-seconds 1
 
-# Tests & lint
-.venv\Scripts\ruff.exe check src tests scripts
+# Back up the database and prove the backup restores (saved to backups/, which Git ignores)
+.venv\Scripts\python.exe scripts/backup_db.py
+
+# Run queued investigations outside Docker (Docker already runs this as the worker service)
+.venv\Scripts\python.exe scripts/run_worker.py
+
+# Tests & lint (set TEST_DATABASE_URL to include the real-PostgreSQL tests; each run uses its own temporary database)
+.venv\Scripts\ruff.exe check src tests scripts migrations
 .venv\Scripts\pytest.exe -v
 ```
 
@@ -112,39 +123,66 @@ docker compose up -d --build --wait
 | :--- | ---: | :--- |
 | `products` | `30` | `26/30` (86.7%) have valid UPCs; `171–205` active months each |
 | `reviews` | `149,692` | Streamed from `14,318,520` raw rows (`933` duplicates dropped, `84` skipped, `2006-03-17` → `2023-09-07`) |
-| `review_tags` | `1,407` | `2023-01 → 2023-09` (`1–3★`) via `gemini-3.5-flash-lite`; **`1,395/1,407` (99.15%) verbatim quotes verified**, `12` rejected |
-| `llm_cache` | `71` | `161,911` input / `101,933` output tokens (paid-rate equiv. `~$0.30`; free tier `$0`); re-run hit cache with `0` API calls |
-| `review_embeddings` | `970 / 1,407` (`68.9%`) | `gemini-embedding-001` (`768` dims, pgvector HNSW); remaining `437` paused cleanly on free-tier `1,000/day` quota |
-| `fda_recalls` / `product_recall_links` | `44` / `50` | All `30` products checked against live openFDA: **`1` product-line match** (`B08F641QFR` Pamela's Baking & Pancake Mix) and **`49` `contextual_only`** |
-| `monthly_metrics` / `alerts` | `498` / `49` | `3` critical, `30` high, `16` warning (`21` cold-start `2023-01` alerts + `28` real 3-month baseline spikes; UI filter toggles `49 → 28`) |
-| `investigations` | `1` | `B00347UJQQ` (Slim Jim): 3 steps, 0 retries, `pass`, 4 verified review citations, 0 false recall claims |
-| `weekly_briefs` / `job_runs` | `44` / `15` | Jan–Sep 2023 historical replay weeks; reruns produced `0` duplicate alerts and `0` duplicate briefs |
-| Tagging accuracy | Not yet validated | No accuracy/precision/recall scores published yet |
-| Automated tests & lint | `77 passed` / clean | Includes RBAC, approval gating, superseded-approval concurrency, prompt injection, recall regressions, and native-UI/API-only invariants |
+| `review_tags` | `2,509` | All `1–3★` reviews from `2022-10 → 2023-09`, plus the 2022 eval sample, via `gemini-3.5-flash-lite` (`v1.0`); **`2,492/2,509` (99.3%) passed the quote check**, `17` rejected |
+| `llm_cache` | `128` | `285,880` input / `180,895` output tokens across cached tagging batches (paid-rate equivalent `~$0.54`) |
+| `review_embeddings` | `1,688 / 2,509` | `gemini-embedding-001` (`768` dims, pgvector HNSW). Covers every tagged 2023 review; the `821` reviews tagged later for the Oct–Dec 2022 baseline are not embedded |
+| `fda_recalls` / `product_recall_links` | `69` / `75` | All `30` products checked against live openFDA, reading every result page: **`1` product-line match** (`B08F641QFR` Pamela's Baking & Pancake Mix) and **`74` `contextual_only`** |
+| `monthly_metrics` / `alerts` | `928` / `82` | Rules `r1.1`: **`14` spike alerts** on fully tagged baselines and **`68` safety reports** for human review (`4` critical, `75` high, `3` warning). The `49` superseded `r1.0` alerts are kept for comparison (see below) |
+| `investigations` | `2` | Both were run under the older rules, before evidence was limited to the alert month. For alert `#66` (Twinings, March), only `2` of `8` cited reviews were from March |
+| `weekly_briefs` / `job_runs` | `44` / `33` | Jan–Sep 2023 replay (`b1.1`; `44` older `b1.0` briefs kept). Rerunning the replay added `0` alerts and `0` briefs |
+| Tagging accuracy (`n=199`) | **`81.4%`** (Macro F1 **`0.713`**) | Beats `keyword_regex_baseline` (`62.8%`, Macro F1 `0.478`); `98.5%` quotes verified, `42.4%` exact severity match (see breakdown below) |
+| Automated tests & lint | `114 passed` / clean | Includes `28` tests against real PostgreSQL: approval gate, database roles, job queue, budget cap, login limits, baseline coverage, and evidence dates |
+
+### Correction: Earlier Spike Alerts Were Overstated
+Earlier versions of this README reported `28` "real 3-month baseline spikes". That was wrong. Only `7–9%` of Oct–Dec 2022 reviews had been tagged, against `100%` from January 2023, so baselines were too low and ordinary months looked like spikes.
+
+After tagging the missing `821` reviews, **`10` of those `28` alerts still hold**. For example, the Twinings March 2023 alert is a `+200%` rise, not `+600%`. Rules `r1.1` now refuse to raise a spike unless at least `95%` of `1–3★` reviews are tagged in the alert month and every baseline month.
+
+### Tagging Evaluation (`n=199` Hand-Labeled Blind Holdout)
+
+Scored against `199/200` independently hand-labeled reviews (`1` blank row skipped, `0` invalid, no prompt or baseline tuning before scoring) using `gemini-3.5-flash-lite` (`prompt_version=v1.0`):
+
+| Model | Accuracy | Macro-P | Macro-R | Macro-F1 |
+| :--- | ---: | ---: | ---: | ---: |
+| `gemini-3.5-flash-lite` | **`0.814`** | **`0.773`** | **`0.742`** | **`0.713`** |
+| `keyword_regex_baseline` | `0.628` | `0.527` | `0.514` | `0.478` |
+
+* **Quote verified rate (eval set):** `0.985` | **Severity exact match (`198` labeled):** `0.424`
+
+| `complaint_type` | Support | Predicted | Precision | Recall | F1 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `safety_illness` | `6` | `10` | `0.400` | `0.667` | `0.500` |
+| `expired_stale` | `15` | `17` | `0.824` | `0.933` | `0.875` |
+| `packaging_damage` | `33` | `32` | `0.875` | `0.849` | `0.862` |
+| `quality_taste` | `96` | `97` | `0.897` | `0.906` | `0.901` |
+| `wrong_missing_item` | `18` | `31` | `0.581` | `1.000` | `0.735` |
+| `other_complaint` | `21` | `6` | `0.833` | `0.238` | `0.370` |
+| `no_complaint` | `10` | `6` | `1.000` | `0.600` | `0.750` |
 
 ### Real Bugs Caught & Fixed During Live Testing
 1. **Gemini `response_schema` rejected `additionalProperties: false`:** Switched to `response_json_schema` while preserving strict local Pydantic `extra="forbid"` validation.
 2. **Model deprecation (`404` on `gemini-2.5-flash`):** Switched default to live-verified `gemini-3.5-flash-lite`.
 3. **Socket reset (`WinError 10054`) during bulk tagging:** Added connection/reset retries and a `60s` HTTP timeout in Gemini/OpenAI adapters.
 4. **Two false-positive openFDA Class I recalls caught and fixed:** *Nutiva Coconut Oil* vs. *Protein Shake* (shared `gmo`, `non`, `usda`, `vegan`) and *Navitas Goji Berries* vs. *Goji Bar* (shared `dried`, `goji` from ingredient text). Both now have regression tests in [tests/test_rag.py](tests/test_rag.py).
-5. **Clean `429` / `502` error mapping:** `POST /api/alerts/{id}/investigate` maps `RateLimitError` to HTTP `429` (instead of generic `500`).
-6. **Approval concurrency hardening:** `submit_decision` locks investigation/alert rows (`FOR UPDATE`), and `create_ticket_gated()` rejects superseded approvals and unknown `cited_sources`.
+5. **Slow AI calls moved out of web requests:** one investigation took `14.95s` against a `15s` UI timeout. `POST /api/alerts/{id}/investigate` now queues a job and returns `202`; a worker runs it, retries after rate limits, and recovers jobs from crashed workers.
+6. **Approval concurrency hardening:** `submit_decision` locks investigation/alert rows (`FOR UPDATE`), and `create_ticket_gated()` takes the same lock and rejects superseded approvals and unknown `cited_sources`.
 
 ---
 
 ## Security & Safety
 * **Privacy:** Raw `user_id` (and `metadata.videos[].user_id`) are never stored or committed; deduplication hashes in memory using a salted SHA-256 `dedup_key`.
 * **Untrusted data:** Reviews and openFDA records are wrapped in `<untrusted_review>` / `<untrusted_fda_record>` delimiters with closing-tag escaping; adversarial tests live strictly outside the dataset ([tests/test_prompt_injection.py](tests/test_prompt_injection.py)).
-* **4-layer human approval gate:** (1) MCP server exposes zero approval-creation tools; (2) `create_ticket_gated()` verifies an existing, `approved`, `'human_ui'`, latest non-superseded record and valid `cited_sources`; (3) DB `CHECK (decision_source = 'human_ui')`; (4) `tickets.approval_id NOT NULL UNIQUE`.
-* **Auth & RBAC:** `scrypt` per-user salted password hashes, `JWT_SECRET` strength/placeholder validation (`>= 32` chars), sliding-window login rate limiting (`429`), and server-side `401`/`403` enforcement (including on `POST /api/alerts/{id}/investigate`).
+* **4-layer human approval gate:** (1) MCP server exposes zero approval-creation tools; (2) `create_ticket_gated()` accepts only an approval ID, verifies it is the latest `approved` human decision, and copies the ticket text from the approved recommendation; (3) a PostgreSQL trigger independently rejects any ticket whose approval is not the latest `approved` decision for that investigation; (4) a unique index allows one ticket per investigation.
+* **Limited database logins:** the API, worker, and MCP server each use their own role. Only the API can record approvals. The worker and MCP server cannot, even if compromised, and none can edit an approval or recommendation afterwards. The admin login is used only for migrations, account seeding, and backups.
+* **Auth & RBAC:** `scrypt` password hashes and server-side `401`/`403` checks. Role and account status are read from the database on every request, so disabling, demoting, or changing the password of an account takes effect immediately. Failed logins are limited per account (`5` in 5 minutes) and per address (`50`), and the limits survive restarts.
+* **Cost control:** every AI call is logged with its estimated paid-rate cost, and calls stop at `LLM_DAILY_BUDGET_USD` per UTC day (default `$1.00`). See the Quality page.
 
 ---
 
 ## Honest Limitations
 1. **Historical cutoff (September 2023):** Data ends `2023-09-07`, and review volume drops >50% after March 2023 (`1,355` in Mar → `609` in Apr → `142` in Aug → `5` in Sep). Not live monitoring.
-2. **Tagging accuracy: not yet validated.** No accuracy, precision, or recall metrics are published yet.
-3. **Partial embedding coverage (`970 / 1,407` = `68.9%`):** Paused on Gemini's free-tier daily quota (`1,000` texts/day).
-4. **Cold-start `2023-01` alerts:** Because tagging starts at `2023-01-01`, `21 / 49` alerts have `baseline_avg_count = 0.00`. Use the UI filter to hide them or tag `2022-10 → 2022-12`.
-5. **`4–5★` reviews untagged:** Zero `4–5★` reviews are tagged, which can miss defects buried inside mixed high-rating reviews.
-6. **Metadata quirks & local-only auth:** `Crystal Light` title is URL-encoded in Amazon's raw metadata; legal brand variants (`Haribo` vs `Haribo of America, Inc.`) were treated separately during selection; `355` rows share exact `(parent_asin, date, lower(text))`. Auth runs over local HTTP without MFA/SSO and uses an in-memory per-process rate limiter.
-7. **No Alembic migrations or lockfile yet:** Schema uses idempotent `sql/init.sql` (`CREATE TABLE IF NOT EXISTS`), and `pyproject.toml` uses `>=` version ranges.
+2. **Eval sample size & known class weaknesses (`n=199`):** `safety_illness` has only `6` labeled examples (`F1=0.500`, wide uncertainty), `other_complaint` has low recall (`0.238`) because mixed/size/price complaints spill into `quality_taste` or `wrong_missing_item`, `wrong_missing_item` over-predicts (`P=0.581`), and exact severity agreement is `42.4%` (subjective boundary between `low`/`medium`/`high`/`critical`). `1` of `200` rows remained blank.
+3. **Safety alerts are deliberately noisy:** every tagged `safety_illness` report raises an alert, but the tagger's precision on that class is only `0.40` (`n=6` labeled). Treat them as a review queue, not confirmed incidents.
+4. **`4–5★` reviews untagged:** Zero `4–5★` reviews are tagged, which can miss defects buried inside mixed high-rating reviews.
+5. **Metadata quirks:** `Crystal Light` title is URL-encoded in Amazon's raw metadata; legal brand variants (`Haribo` vs `Haribo of America, Inc.`) were treated separately during selection; `355` rows share exact `(parent_asin, date, lower(text))`.
+6. **No SSO or MFA:** accounts are email and password only. Everyone using the web UI shares its address, so the per-address login limit applies to them together.

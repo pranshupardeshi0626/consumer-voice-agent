@@ -14,14 +14,14 @@ from typing import Any
 from mcp.server import MCPServer
 
 from cva.config import get_settings
-from cva.db import apply_schema, get_conn
+from cva.db import get_conn
 from cva.mcp_server.tools import (
     compare_products_tool,
     create_ticket_gated,
     get_trend_tool,
     search_reviews_tool,
 )
-from cva.providers.factory import get_embedding_provider
+from cva.providers.metering import metered_embedding
 
 
 def create_mcp_server() -> MCPServer:
@@ -37,8 +37,8 @@ def create_mcp_server() -> MCPServer:
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
         """Semantic search over ingested grocery reviews (pgvector). Returns cited REV:<id> rows."""
-        settings = get_settings()
-        emb = get_embedding_provider(settings)
+        settings = get_settings().as_role("mcp")
+        emb = metered_embedding(settings, "mcp_search")
         parsed_month = date.fromisoformat(as_of_month) if as_of_month else None
         with get_conn(settings) as conn:
             return search_reviews_tool(
@@ -58,7 +58,7 @@ def create_mcp_server() -> MCPServer:
         months: int = 12,
     ) -> dict[str, Any]:
         """Get deterministic monthly review volume, average rating, and complaint metrics (historical data ends 2023)."""
-        settings = get_settings()
+        settings = get_settings().as_role("mcp")
         with get_conn(settings) as conn:
             return get_trend_tool(
                 conn,
@@ -73,7 +73,7 @@ def create_mcp_server() -> MCPServer:
         complaint_type: str | None = None,
     ) -> list[dict[str, Any]]:
         """Compare review stats, tagged complaint counts, and verified openFDA matches across products."""
-        settings = get_settings()
+        settings = get_settings().as_role("mcp")
         with get_conn(settings) as conn:
             return compare_products_tool(
                 conn,
@@ -84,22 +84,13 @@ def create_mcp_server() -> MCPServer:
     @mcp.tool()
     def create_ticket(
         approval_id: int,
-        title: str,
-        body: str,
-        priority: str = "medium",
-        cited_sources: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Create an action ticket ONLY when a verified human 'approved' record exists for approval_id."""
-        settings = get_settings()
+        """Create the ticket a human approved. Its text is the approved recommendation, unchanged."""
+        settings = get_settings().as_role("mcp")
         with get_conn(settings) as conn:
-            apply_schema(conn)
             return create_ticket_gated(
                 conn,
                 approval_id=approval_id,
-                title=title,
-                body=body,
-                priority=priority,
-                cited_sources=cited_sources,
             )
 
     return mcp

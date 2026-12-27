@@ -1,4 +1,5 @@
 -- Consumer Voice Agent schema (PostgreSQL 16 + pgvector)
+-- FROZEN: this is migration 0001. Make every later change as a new file in migrations/versions.
 -- Note: Raw user_id from Amazon Reviews 2023 is NEVER stored.
 -- Only a salted SHA-256 fingerprint (dedup_key) is used for idempotent deduplication.
 
@@ -128,6 +129,8 @@ CREATE TABLE IF NOT EXISTS monthly_metrics (
     UNIQUE (parent_asin, period_month, complaint_type, prompt_version, model)
 );
 
+ALTER TABLE monthly_metrics ADD COLUMN IF NOT EXISTS baseline_complete BOOLEAN;
+
 CREATE INDEX IF NOT EXISTS idx_monthly_metrics_prod_month
     ON monthly_metrics (parent_asin, period_month);
 
@@ -253,6 +256,36 @@ CREATE TABLE IF NOT EXISTS tickets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tickets_product ON tickets (parent_asin);
+
+-- One ticket per investigation, however many times it is approved.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tickets_investigation ON tickets (investigation_id);
+
+-- A foreign key only proves an approval row exists. This trigger proves it says "approved",
+-- belongs to the same investigation, and is still the latest decision.
+CREATE OR REPLACE FUNCTION enforce_ticket_approval() RETURNS trigger AS $$
+DECLARE
+    latest RECORD;
+BEGIN
+    -- Serializes with decisions, which lock the same investigation row.
+    PERFORM 1 FROM investigations WHERE investigation_id = NEW.investigation_id FOR UPDATE;
+    SELECT approval_id, decision INTO latest
+    FROM approvals
+    WHERE investigation_id = NEW.investigation_id
+    ORDER BY approval_id DESC
+    LIMIT 1;
+    IF latest.approval_id IS DISTINCT FROM NEW.approval_id
+       OR latest.decision IS DISTINCT FROM 'approved' THEN
+        RAISE EXCEPTION 'ticket blocked: approval % is not the latest approved decision for investigation %',
+            NEW.approval_id, NEW.investigation_id
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER trg_ticket_approval
+    BEFORE INSERT OR UPDATE OF approval_id, investigation_id ON tickets
+    FOR EACH ROW EXECUTE FUNCTION enforce_ticket_approval();
 CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets (status);
 
 -- === Phase 8: Auth Users (RBAC), Weekly Briefs, Job Runs, Telemetry ===

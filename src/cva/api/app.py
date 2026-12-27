@@ -9,21 +9,22 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import Numeric, desc, func, select
+from sqlalchemy import Numeric, Select, desc, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from cva.agents.graph import build_investigation_graph
-from cva.agents.store import save_investigation
+from cva.agents.jobs import enqueue_investigation
 from cva.auth import (
     CurrentUser,
-    LoginRateLimiter,
+    authenticate,
     create_access_token,
     get_current_user,
     require_approver,
-    verify_password,
 )
+from cva.automation.replay import BRIEF_VERSION
 from cva.config import get_settings
-from cva.db import get_conn
+from cva.db import get_pooled_conn
+from cva.detection.engine import RULE_VERSION, SAFETY_TYPE
 from cva.eval.metrics import load_human_labels
 from cva.logging_utils import get_json_logger
 from cva.mcp_server.tools import (
@@ -45,12 +46,8 @@ from cva.models import (
     Review,
     ReviewTag,
     Ticket,
-    User,
     WeeklyBrief,
 )
-from cva.providers.base import ProviderError, RateLimitError
-from cva.providers.factory import get_embedding_provider, get_llm_provider
-from cva.rag.retriever import retrieve_evidence
 from cva.sa_db import get_db_session
 from cva.tagging.estimator import MODEL_PRICING_PER_1M
 from cva.tagging.pipeline import PROMPT_VERSION
@@ -58,6 +55,30 @@ from cva.tagging.pipeline import PROMPT_VERSION
 DATA_TIMEFRAME_NOTE = "Historical replay: data ends in September 2023 (not live monitoring)."
 
 logger = get_json_logger("cva.api")
+
+
+class Page:
+    """Shared limit/offset query parameters for list endpoints."""
+
+    def __init__(
+        self, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)
+    ) -> None:
+        self.limit = limit
+        self.offset = offset
+
+    def fetch(self, db: Session, stmt: Select) -> tuple[list[Any], dict[str, int]]:
+        """Return this page of rows plus the total number available."""
+        total = db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
+        rows = db.execute(stmt.limit(self.limit).offset(self.offset)).all()
+        return rows, {"total": total, "limit": self.limit, "offset": self.offset}
+
+
+def _current_tags() -> tuple[Any, ...]:
+    """Limit tag counts to the active prompt and model, so upgrades never double-count reviews."""
+    return (
+        ReviewTag.prompt_version == PROMPT_VERSION,
+        ReviewTag.model == get_settings().llm_model,
+    )
 
 
 class LoginRequest(BaseModel):
@@ -71,11 +92,9 @@ class DecisionRequest(BaseModel):
 
 
 class CreateTicketRequest(BaseModel):
+    """Ticket text always comes from the approved recommendation, so only the ID is accepted."""
+
     approval_id: int = Field(gt=0)
-    title: str = Field(min_length=3, max_length=300)
-    body: str = Field(min_length=3, max_length=5000)
-    priority: Literal["low", "medium", "high", "critical"] = "medium"
-    cited_sources: list[str] = Field(default_factory=list)
 
 
 def create_app() -> FastAPI:
@@ -84,7 +103,6 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description=DATA_TIMEFRAME_NOTE,
     )
-    login_limiter = LoginRateLimiter(max_attempts=5, window_seconds=60.0)
 
     @app.middleware("http")
     async def structured_logging_middleware(request: Request, call_next):
@@ -107,8 +125,18 @@ def create_app() -> FastAPI:
         )
         return response
 
+    @app.get("/health/live")
+    def live() -> dict[str, str]:
+        return {"status": "ok"}
+
     @app.get("/health")
-    def health() -> dict[str, str]:
+    def health(db: Session = Depends(get_db_session)) -> dict[str, str]:
+        """Ready only when the database answers."""
+        try:
+            db.execute(text("SELECT 1"))
+        except SQLAlchemyError as exc:
+            logger.error("health_check_failed", extra={"structured": {"error": type(exc).__name__}})
+            raise HTTPException(status_code=503, detail="Database unavailable.") from exc
         return {"status": "ok", "data_note": DATA_TIMEFRAME_NOTE}
 
     @app.post("/api/auth/login")
@@ -118,19 +146,12 @@ def create_app() -> FastAPI:
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
         settings = get_settings()
-        email = payload.email.strip().lower()
-        client_host = request.client.host if request.client else "unknown"
-        rate_key = f"{client_host}:{email}"
-        login_limiter.check_allowed(rate_key)
-
-        user = db.scalar(select(User).where(func.lower(User.email) == email))
-        if user is None or not verify_password(payload.password, user.password_hash):
-            login_limiter.record_failure(rate_key)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password.",
-            )
-        login_limiter.reset(rate_key)
+        user = authenticate(
+            db,
+            email=payload.email,
+            password=payload.password,
+            ip=request.client.host if request.client else "unknown",
+        )
         current = CurrentUser(
             user_id=user.user_id,
             email=user.email,
@@ -138,7 +159,8 @@ def create_app() -> FastAPI:
             role=user.role,  # type: ignore[arg-type]
         )
         token = create_access_token(
-            current,
+            user.user_id,
+            token_version=user.token_version,
             secret=settings.jwt_secret,
             expire_minutes=settings.jwt_expire_minutes,
         )
@@ -153,17 +175,24 @@ def create_app() -> FastAPI:
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        open_alerts = db.scalar(select(func.count(Alert.alert_id)).where(Alert.status == "open")) or 0
+        open_alerts = (
+            db.scalar(
+                select(func.count(Alert.alert_id)).where(
+                    Alert.status == "open", Alert.rule_version == RULE_VERSION
+                )
+            )
+            or 0
+        )
         products_monitored = db.scalar(select(func.count(Product.parent_asin))) or 0
         with_upc = (
             db.scalar(select(func.count(Product.parent_asin)).where(Product.upc.is_not(None))) or 0
         )
         total_reviews = db.scalar(select(func.count(Review.review_id))) or 0
-        tagged_reviews = db.scalar(select(func.count(func.distinct(ReviewTag.review_id)))) or 0
+        tagged_reviews = db.scalar(select(func.count(ReviewTag.tag_id)).where(*_current_tags())) or 0
         complaint_tags = (
             db.scalar(
                 select(func.count(ReviewTag.tag_id)).where(
-                    ReviewTag.complaint_type != "no_complaint"
+                    *_current_tags(), ReviewTag.complaint_type != "no_complaint"
                 )
             )
             or 0
@@ -171,6 +200,7 @@ def create_app() -> FastAPI:
         verified_quotes = (
             db.scalar(
                 select(func.count(ReviewTag.tag_id)).where(
+                    *_current_tags(),
                     ReviewTag.complaint_type != "no_complaint",
                     ReviewTag.quote_verified.is_(True),
                 )
@@ -206,7 +236,7 @@ def create_app() -> FastAPI:
         # Top tagged complaint types
         type_rows = db.execute(
             select(ReviewTag.complaint_type, func.count(ReviewTag.tag_id).label("cnt"))
-            .where(ReviewTag.complaint_type != "no_complaint")
+            .where(*_current_tags(), ReviewTag.complaint_type != "no_complaint")
             .group_by(ReviewTag.complaint_type)
             .order_by(desc("cnt"))
         ).all()
@@ -279,7 +309,11 @@ def create_app() -> FastAPI:
         breakdown_rows = db.execute(
             select(ReviewTag.complaint_type, func.count(ReviewTag.tag_id).label("cnt"))
             .join(Review, Review.review_id == ReviewTag.review_id)
-            .where(Review.parent_asin == parent_asin, ReviewTag.complaint_type != "no_complaint")
+            .where(
+                *_current_tags(),
+                Review.parent_asin == parent_asin,
+                ReviewTag.complaint_type != "no_complaint",
+            )
             .group_by(ReviewTag.complaint_type)
             .order_by(desc("cnt"))
         ).all()
@@ -364,9 +398,10 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         asin_list = [a.strip() for a in asins.split(",") if a.strip()]
         settings = get_settings()
-        with get_conn(settings) as conn:
+        with get_pooled_conn(settings.as_role("api")) as conn:
             items = compare_products_tool(
                 conn,
+                model=settings.llm_model,
                 parent_asins=asin_list,
                 complaint_type=complaint_type,
             )
@@ -377,6 +412,8 @@ def create_app() -> FastAPI:
         status_filter: str | None = Query(default=None, alias="status"),
         severity: str | None = None,
         hide_cold_start: bool = False,
+        rule_version: str = RULE_VERSION,
+        page: Page = Depends(),
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
@@ -393,17 +430,22 @@ def create_app() -> FastAPI:
             select(Alert, Product.title, Product.brand, latest_inv_sub.c.latest_investigation_id)
             .join(Product, Product.parent_asin == Alert.parent_asin)
             .outerjoin(latest_inv_sub, latest_inv_sub.c.alert_id == Alert.alert_id)
-            .order_by(desc(Alert.period_month), desc(Alert.created_at))
+            .where(Alert.rule_version == rule_version)
+            .order_by(desc(Alert.period_month), desc(Alert.alert_id))
         )
         if status_filter:
             stmt = stmt.where(Alert.status == status_filter)
         if severity:
             stmt = stmt.where(Alert.alert_severity == severity)
         if hide_cold_start:
-            stmt = stmt.where(Alert.relative_rise.is_not(None))
-        rows = db.execute(stmt).all()
+            # Never hide safety reports, which often have no earlier baseline
+            stmt = stmt.where(
+                Alert.relative_rise.is_not(None) | (Alert.complaint_type == SAFETY_TYPE)
+            )
+        rows, info = page.fetch(db, stmt)
         return {
             "data_note": DATA_TIMEFRAME_NOTE,
+            "page": info,
             "items": [
                 {
                     "alert_id": a.alert_id,
@@ -427,94 +469,58 @@ def create_app() -> FastAPI:
             ],
         }
 
-    @app.post("/api/alerts/{alert_id}/investigate", status_code=201)
+    @app.post("/api/alerts/{alert_id}/investigate", status_code=202)
     def investigate_alert(
         alert_id: int,
         approver: CurrentUser = Depends(require_approver),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        """Run RAG (as_of_month=alert.period_month) + LangGraph investigation for a real alert."""
-        alert = db.get(Alert, alert_id)
-        if alert is None:
+        """Queue an investigation. Returns the active job if this alert already has one."""
+        if db.get(Alert, alert_id) is None:
             raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found.")
-        prod = db.get(Product, alert.parent_asin)
-        if prod is None:
-            raise HTTPException(status_code=404, detail=f"Product {alert.parent_asin} not found.")
-
-        settings = get_settings()
-        query = alert.complaint_type.replace("_", " ")
-        with get_conn(settings) as conn:
-            try:
-                emb = get_embedding_provider(settings)
-                bundle = retrieve_evidence(
-                    conn,
-                    parent_asin=alert.parent_asin,
-                    query=query,
-                    embedding_provider=emb,
-                    complaint_type=alert.complaint_type,
-                    as_of_month=alert.period_month,
-                    prompt_version=PROMPT_VERSION,
-                    tag_model=settings.llm_model,
-                    top_k=8,
-                )
-                llm = get_llm_provider(settings)
-                graph = build_investigation_graph(llm)
-                result = graph.invoke(
-                    {
-                        "product_title": prod.title,
-                        "product_brand": prod.brand,
-                        "complaint_type": alert.complaint_type,
-                        "period_month": alert.period_month.isoformat(),
-                        "bundle": bundle,
-                        "min_reviews": 2,
-                        "max_retries": 2,
-                        "max_steps": 6,
-                        "retries_used": 0,
-                        "steps_used": 0,
-                        "trace": [],
-                    }
-                )
-            except RateLimitError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="AI provider rate limit / daily quota reached. Retry later.",
-                ) from exc
-            except ProviderError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"AI provider error: {exc}",
-                ) from exc
-            inv_id = save_investigation(
-                conn,
-                parent_asin=alert.parent_asin,
-                complaint_type=alert.complaint_type,
-                period_month=alert.period_month,
-                state=result,
-                alert_id=alert.alert_id,
+        with get_pooled_conn(get_settings().as_role("api")) as conn:
+            job, created = enqueue_investigation(
+                conn, alert_id=alert_id, requested_by=approver.email
             )
-
         return {
-            "investigation_id": inv_id,
-            "alert_id": alert.alert_id,
-            "parent_asin": alert.parent_asin,
-            "outcome": result["writer_output"]["outcome"],
-            "reviews_retrieved": len(bundle.reviews),
-            "matched_recalls": len(bundle.matched_recalls),
-            "contextual_recalls": len(bundle.contextual_recalls),
+            "job_id": job["job_id"],
+            "alert_id": alert_id,
+            "status": job["status"],
+            "already_active": not created,
         }
 
-    @app.get("/api/investigations")
-    def list_investigations(
+    @app.get("/api/jobs/{job_id}")
+    def get_job(
+        job_id: int,
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        rows = db.execute(
+        row = db.execute(
+            text(
+                "SELECT job_id, alert_id, status, attempts, investigation_id, error_message"
+                " FROM investigation_jobs WHERE job_id = :job_id"
+            ),
+            {"job_id": job_id},
+        ).mappings().first()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found.")
+        return dict(row)
+
+    @app.get("/api/investigations")
+    def list_investigations(
+        page: Page = Depends(),
+        user: CurrentUser = Depends(get_current_user),
+        db: Session = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        rows, info = page.fetch(
+            db,
             select(Investigation, Product.title, Product.brand)
             .join(Product, Product.parent_asin == Investigation.parent_asin)
-            .order_by(desc(Investigation.created_at))
-        ).all()
+            .order_by(desc(Investigation.investigation_id)),
+        )
         return {
             "data_note": DATA_TIMEFRAME_NOTE,
+            "page": info,
             "items": [
                 {
                     "investigation_id": inv.investigation_id,
@@ -635,12 +641,9 @@ def create_app() -> FastAPI:
         approver: CurrentUser = Depends(require_approver),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        # Row-level lock prevents concurrent conflicting approvals/status overwrites
-        inv = db.scalar(
-            select(Investigation)
-            .where(Investigation.investigation_id == investigation_id)
-            .with_for_update()
-        )
+        # Ticket creation takes the same lock, so decisions and tickets never race
+        db.execute(select(func.lock_investigation(investigation_id)))
+        inv = db.get(Investigation, investigation_id)
         if inv is None:
             raise HTTPException(status_code=404, detail=f"Investigation {investigation_id} not found.")
 
@@ -676,16 +679,12 @@ def create_app() -> FastAPI:
         payload: CreateTicketRequest,
         approver: CurrentUser = Depends(require_approver),
     ) -> dict[str, Any]:
-        settings = get_settings()
+        settings = get_settings().as_role("api")
         try:
-            with get_conn(settings) as conn:
+            with get_pooled_conn(settings) as conn:
                 return create_ticket_gated(
                     conn,
                     approval_id=payload.approval_id,
-                    title=payload.title,
-                    body=payload.body,
-                    priority=payload.priority,
-                    cited_sources=payload.cited_sources,
                 )
         except ApprovalRequiredError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
@@ -694,16 +693,19 @@ def create_app() -> FastAPI:
 
     @app.get("/api/tickets")
     def list_tickets(
+        page: Page = Depends(),
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        rows = db.execute(
-            select(Ticket, Product.title)
+        rows, info = page.fetch(
+            db,
+            select(Ticket, Product.title.label("product_title"))
             .join(Product, Product.parent_asin == Ticket.parent_asin)
-            .order_by(desc(Ticket.created_at))
-        ).all()
+            .order_by(desc(Ticket.ticket_id)),
+        )
         return {
             "data_note": DATA_TIMEFRAME_NOTE,
+            "page": info,
             "items": [
                 {
                     "ticket_id": t.ticket_id,
@@ -724,12 +726,14 @@ def create_app() -> FastAPI:
 
     @app.get("/api/approvals")
     def list_approvals(
+        page: Page = Depends(),
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        rows = db.scalars(select(Approval).order_by(desc(Approval.decided_at))).all()
+        rows, info = page.fetch(db, select(Approval).order_by(desc(Approval.approval_id)))
         return {
             "data_note": DATA_TIMEFRAME_NOTE,
+            "page": info,
             "items": [
                 {
                     "approval_id": a.approval_id,
@@ -741,18 +745,25 @@ def create_app() -> FastAPI:
                     "comment": a.comment,
                     "decided_at": a.decided_at.isoformat(),
                 }
-                for a in rows
+                for (a,) in rows
             ],
         }
 
     @app.get("/api/briefs")
     def list_briefs(
+        page: Page = Depends(),
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        rows = db.scalars(select(WeeklyBrief).order_by(desc(WeeklyBrief.week_end))).all()
+        rows, info = page.fetch(
+            db,
+            select(WeeklyBrief)
+            .where(WeeklyBrief.brief_version == BRIEF_VERSION)
+            .order_by(desc(WeeklyBrief.week_end)),
+        )
         return {
             "data_note": DATA_TIMEFRAME_NOTE,
+            "page": info,
             "items": [
                 {
                     "brief_id": b.brief_id,
@@ -763,7 +774,7 @@ def create_app() -> FastAPI:
                     "summary_md": b.summary_md,
                     "stats": b.stats_json,
                 }
-                for b in rows
+                for (b,) in rows
             ],
         }
 
@@ -772,11 +783,11 @@ def create_app() -> FastAPI:
         user: CurrentUser = Depends(get_current_user),
         db: Session = Depends(get_db_session),
     ) -> dict[str, Any]:
-        total_tags = db.scalar(select(func.count(ReviewTag.tag_id))) or 0
+        total_tags = db.scalar(select(func.count(ReviewTag.tag_id)).where(*_current_tags())) or 0
         complaint_tags = (
             db.scalar(
                 select(func.count(ReviewTag.tag_id)).where(
-                    ReviewTag.complaint_type != "no_complaint"
+                    *_current_tags(), ReviewTag.complaint_type != "no_complaint"
                 )
             )
             or 0
@@ -784,6 +795,7 @@ def create_app() -> FastAPI:
         verified_quotes = (
             db.scalar(
                 select(func.count(ReviewTag.tag_id)).where(
+                    *_current_tags(),
                     ReviewTag.complaint_type != "no_complaint",
                     ReviewTag.quote_verified.is_(True),
                 )
@@ -828,6 +840,17 @@ def create_app() -> FastAPI:
                 "invalid": invalid,
             }
 
+        usage = db.execute(
+            text(
+                "SELECT task_name, count(*) AS calls, sum(input_tokens) AS input_tokens,"
+                " sum(output_tokens) AS output_tokens, sum(est_cost_usd)::float AS est_cost_usd,"
+                " coalesce(sum(est_cost_usd) FILTER"
+                " (WHERE created_at >= date_trunc('day', NOW(), 'UTC')), 0)::float AS today_usd"
+                " FROM llm_usage_logs WHERE created_at > NOW() - INTERVAL '30 days'"
+                " GROUP BY task_name ORDER BY est_cost_usd DESC"
+            )
+        ).mappings().all()
+
         ingestion_runs = db.scalars(select(IngestionRun).order_by(desc(IngestionRun.run_id)).limit(10)).all()
         job_runs = db.scalars(select(JobRun).order_by(desc(JobRun.job_run_id)).limit(20)).all()
 
@@ -846,6 +869,11 @@ def create_app() -> FastAPI:
             },
             "eval_csv": eval_status,
             "llm_usage": llm_usage,
+            "ai_spend": {
+                "today_usd": sum(u["today_usd"] for u in usage),
+                "daily_budget_usd": get_settings().llm_daily_budget_usd,
+                "last_30_days": [dict(u) for u in usage],
+            },
             "ingestion_runs": [
                 {
                     "run_id": r.run_id,

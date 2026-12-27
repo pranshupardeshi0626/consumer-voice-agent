@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from datetime import date
 
 from cva.config import get_settings
-from cva.db import apply_schema, get_conn
+from cva.db import get_conn
 from cva.detection.engine import DetectionConfig, run_detection
 from cva.tagging.pipeline import PROMPT_VERSION
 
@@ -26,20 +27,19 @@ def main() -> None:
     parser.add_argument("--prompt-version", type=str, default=PROMPT_VERSION)
     args = parser.parse_args()
 
-    settings = get_settings()
+    settings = get_settings().as_role("worker")
     base = DetectionConfig.from_settings(settings)
-    cfg = DetectionConfig(
+    cfg = replace(
+        base,
         min_count=args.min_count if args.min_count is not None else base.min_count,
         min_relative_rise=args.min_rise if args.min_rise is not None else base.min_relative_rise,
         min_share_delta=args.min_share_delta if args.min_share_delta is not None else base.min_share_delta,
         baseline_months=args.baseline_months if args.baseline_months is not None else base.baseline_months,
-        rule_version=base.rule_version,
     )
     model = args.model or settings.llm_model
     target_month = _parse_date(args.target_month)
 
     with get_conn(settings) as conn:
-        apply_schema(conn)
         summary, alerts = run_detection(
             conn,
             config=cfg,
@@ -53,6 +53,7 @@ def main() -> None:
     print(f"Model / prompt_version : {model} / {args.prompt_version}")
     print(f"Thresholds             : {cfg.to_dict()}")
     print(f"Metrics upserted       : {summary.metrics_upserted}")
+    print(f"Incomplete baselines   : {summary.metrics_incomplete_baseline}")
     print(f"Alerts triggered       : {summary.alerts_triggered}")
     print(f"Alerts newly inserted  : {summary.alerts_inserted}")
     print(f"Alerts deduplicated    : {summary.alerts_deduplicated}")

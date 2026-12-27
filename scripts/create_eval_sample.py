@@ -25,7 +25,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("data/eval/labeling_sample.csv"))
     args = parser.parse_args()
 
-    settings = get_settings()
+    settings = get_settings().as_role("worker")
     with get_conn(settings) as conn:
         rows = sample_reviews_from_db(
             conn,

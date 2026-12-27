@@ -15,6 +15,11 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4.1-mini": (0.40, 1.60),
 }
 
+EMBEDDING_PRICING_PER_1M: dict[str, float] = {
+    "gemini-embedding-001": 0.15,
+    "text-embedding-3-small": 0.02,
+}
+
 DEFAULT_SYSTEM_OVERHEAD_TOKENS = 380
 DEFAULT_ITEM_FRAMING_TOKENS = 35
 DEFAULT_OUTPUT_TOKENS_PER_REVIEW = 65

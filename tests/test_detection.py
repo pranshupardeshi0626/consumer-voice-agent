@@ -83,7 +83,7 @@ def test_evaluate_alerts_enforces_min_count_rise_and_share_delta() -> None:
     assert alerts[0].alert_severity == "high"
 
 
-def test_safety_illness_alert_is_always_critical() -> None:
+def test_safety_illness_cluster_is_critical() -> None:
     totals = {("P_SAFE", date(2023, 3, 1)): (20, 10)}
     counts = {("P_SAFE", date(2023, 3, 1), "safety_illness"): 5}
     metrics = compute_monthly_metrics(
@@ -96,3 +96,32 @@ def test_safety_illness_alert_is_always_critical() -> None:
     assert len(alerts) == 1
     assert alerts[0].alert_severity == "critical"
     assert alerts[0].relative_rise is None  # baseline was 0 (new-onset spike)
+
+
+def _spike(coverage: dict[tuple[str, date], float]) -> list:
+    totals = {("P1", date(2022, m, 1)): (100, 0) for m in (10, 11, 12)}
+    totals[("P1", date(2023, 1, 1))] = (100, 20)
+    metrics = compute_monthly_metrics(
+        totals_by_product_month=totals,
+        counts_by_key={("P1", date(2023, 1, 1), "expired_stale"): 12},
+        coverage_by_product_month=coverage,
+    )
+    return evaluate_alerts(metrics, DetectionConfig())
+
+
+def test_under_tagged_months_never_produce_a_spike() -> None:
+    full = {("P1", date(2022, m, 1)): 1.0 for m in (10, 11, 12)} | {("P1", date(2023, 1, 1)): 1.0}
+    assert len(_spike(full)) == 1
+    # One sparse baseline month, or a sparse current month, makes the comparison meaningless
+    assert _spike(full | {("P1", date(2022, 10, 1)): 0.07}) == []
+    assert _spike(full | {("P1", date(2023, 1, 1)): 0.5}) == []
+
+
+def test_single_safety_report_alerts_even_without_a_baseline() -> None:
+    metrics = compute_monthly_metrics(
+        totals_by_product_month={("P1", date(2023, 3, 1)): (500, 3)},
+        counts_by_key={("P1", date(2023, 3, 1), "safety_illness"): 1},
+        coverage_by_product_month={("P1", date(2023, 2, 1)): 0.0},
+    )
+    alerts = evaluate_alerts(metrics, DetectionConfig())
+    assert [a.alert_severity for a in alerts] == ["high"]

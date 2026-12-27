@@ -8,8 +8,8 @@ from datetime import date
 from cva.agents.graph import build_investigation_graph
 from cva.agents.store import save_investigation
 from cva.config import get_settings
-from cva.db import apply_schema, get_conn
-from cva.providers.factory import get_embedding_provider, get_llm_provider
+from cva.db import get_conn
+from cva.providers.metering import metered_embedding, metered_llm
 from cva.rag.retriever import retrieve_evidence
 
 
@@ -23,11 +23,10 @@ def main() -> None:
     parser.add_argument("--max-retries", type=int, default=2)
     args = parser.parse_args()
 
-    settings = get_settings()
+    settings = get_settings().as_role("worker")
     period_month = date.fromisoformat(args.period_month) if args.period_month else None
 
     with get_conn(settings) as conn:
-        apply_schema(conn)
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT parent_asin, title, brand FROM products WHERE parent_asin = %s",
@@ -37,13 +36,14 @@ def main() -> None:
         if not prod:
             raise ValueError(f"Product not found: {args.asin}")
 
-        emb = get_embedding_provider(settings)
+        emb = metered_embedding(settings, "investigation_cli")
         bundle = retrieve_evidence(
             conn,
             parent_asin=args.asin,
             query=args.query,
             embedding_provider=emb,
             as_of_month=period_month,
+            since_month=period_month,
             top_k=6,
         )
         print(
@@ -52,7 +52,7 @@ def main() -> None:
             f"contextual_recalls={len(bundle.contextual_recalls)}"
         )
 
-        llm = get_llm_provider(settings)
+        llm = metered_llm(settings, "investigation_cli")
         app = build_investigation_graph(llm)
         result = app.invoke(
             {

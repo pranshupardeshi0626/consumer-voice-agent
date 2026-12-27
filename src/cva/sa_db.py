@@ -17,8 +17,10 @@ class Base(DeclarativeBase):
 
 @lru_cache(maxsize=1)
 def get_engine() -> Engine:
-    settings = get_settings()
-    return create_engine(settings.sqlalchemy_url, pool_pre_ping=True, future=True)
+    settings = get_settings().as_role("api")
+    return create_engine(
+        settings.sqlalchemy_url, pool_pre_ping=True, pool_size=10, max_overflow=5, pool_timeout=10
+    )
 
 
 @lru_cache(maxsize=1)

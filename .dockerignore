@@ -29,3 +29,4 @@ data/eval/*.csv
 *.log
 pgdata
 README.md
+backups

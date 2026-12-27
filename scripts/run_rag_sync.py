@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 
 from cva.config import get_settings
-from cva.db import apply_schema, get_conn
-from cva.providers.factory import get_embedding_provider
+from cva.db import get_conn
+from cva.providers.metering import metered_embedding
 from cva.rag.embeddings import embed_and_store_reviews, fetch_unembedded_reviews
 from cva.rag.openfda import fetch_openfda_recalls, upsert_recalls_and_links
 from cva.rag.retriever import search_similar_reviews
@@ -23,12 +23,11 @@ def main() -> None:
     parser.add_argument("--query", type=str, default=None, help="Optional semantic search test query")
     args = parser.parse_args()
 
-    settings = get_settings()
+    settings = get_settings().as_role("worker")
     with get_conn(settings) as conn:
-        apply_schema(conn)
 
         if args.embed_tagged:
-            provider = get_embedding_provider(settings)
+            provider = metered_embedding(settings, "embedding")
             reviews = fetch_unembedded_reviews(
                 conn,
                 model=provider.model,
@@ -64,7 +63,6 @@ def main() -> None:
                 recalls = fetch_openfda_recalls(
                     query_term,
                     api_key="" if args.no_fda_key else settings.openfda_api_key,
-                    limit=10,
                 )
                 links = upsert_recalls_and_links(
                     conn,
@@ -90,7 +88,7 @@ def main() -> None:
             )
 
         if args.query:
-            provider = get_embedding_provider(settings)
+            provider = metered_embedding(settings, "embedding")
             hits = search_similar_reviews(
                 conn,
                 query=args.query,

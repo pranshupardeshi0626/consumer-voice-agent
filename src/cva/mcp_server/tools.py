@@ -213,12 +213,11 @@ def create_ticket_gated(
     conn: psycopg.Connection,
     *,
     approval_id: int | None,
-    title: str,
-    body: str,
-    priority: str = "medium",
-    cited_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a ticket ONLY if a verified human 'approved' record exists in `approvals`.
+
+    Title, body, priority, and citations come from the stored recommendation the human
+    approved. Callers cannot supply or change them.
 
     Raises ApprovalRequiredError in code if:
     - approval_id is missing, invalid, or does not exist
@@ -231,18 +230,11 @@ def create_ticket_gated(
             "create_ticket blocked: a valid positive human approval_id is required."
         )
 
-    norm_priority = priority.strip().lower()
-    if norm_priority not in _VALID_PRIORITIES:
-        raise ValueError(f"Invalid priority {priority!r}; expected one of {sorted(_VALID_PRIORITIES)}")
-
-    if not title.strip() or not body.strip():
-        raise ValueError("Ticket title and body must be non-empty.")
-
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT a.approval_id, a.investigation_id, a.alert_id, a.decision,
-                   a.decided_by, a.decision_source, i.parent_asin
+                   a.decided_by, a.decision_source, i.parent_asin, i.recommendation_json
             FROM approvals a
             JOIN investigations i ON i.investigation_id = a.investigation_id
             WHERE a.approval_id = %s
@@ -274,6 +266,9 @@ def create_ticket_gated(
                 f"create_ticket blocked: decided_by={approval['decided_by']!r} is not a valid human reviewer."
             )
 
+        # Decisions take this same lock, so none can land between the check and the insert
+        cur.execute("SELECT lock_investigation(%s)", (approval["investigation_id"],))
+
         # Concurrency/state guard: verify this approval is still the LATEST decision
         cur.execute(
             """
@@ -292,8 +287,20 @@ def create_ticket_gated(
                 f"newer decision approval_id={latest['approval_id']} ({latest['decision']!r})."
             )
 
+        rec = approval["recommendation_json"] or {}
+        title = str(rec.get("headline") or "").strip() or f"Action for {approval['parent_asin']}"
+        body = (
+            str(rec.get("recommended_action") or "").strip()
+            or "Follow up on investigation findings."
+        )
+        priority = str(rec.get("urgency") or "medium").strip().lower()
+        if priority not in _VALID_PRIORITIES:
+            raise ValueError(
+                f"Invalid priority {priority!r}; expected one of {sorted(_VALID_PRIORITIES)}"
+            )
+
         # Validate any cited_sources exist in the database (zero fabricated citation IDs)
-        clean_sources = list(dict.fromkeys(cited_sources or []))
+        clean_sources = list(dict.fromkeys(rec.get("cited_sources") or []))
         bad_sources: list[str] = []
         for sid in clean_sources:
             if not isinstance(sid, str):
@@ -312,11 +319,11 @@ def create_ticket_gated(
         if bad_sources:
             raise ValueError(f"Unknown or malformed cited_sources: {bad_sources}")
 
-        # Idempotency check: one approval -> at most one ticket
+        # Idempotency check: one investigation -> at most one ticket
         cur.execute(
             "SELECT ticket_id, approval_id, investigation_id, parent_asin, title, priority, status, created_at "
-            "FROM tickets WHERE approval_id = %s",
-            (approval_id,),
+            "FROM tickets WHERE investigation_id = %s",
+            (approval["investigation_id"],),
         )
         existing = cur.fetchone()
         if existing is not None:
@@ -338,9 +345,9 @@ def create_ticket_gated(
                 approval_id,
                 approval["investigation_id"],
                 approval["parent_asin"],
-                title.strip(),
-                body.strip(),
-                norm_priority,
+                title,
+                body,
+                priority,
                 Jsonb(clean_sources),
             ),
         )

@@ -9,6 +9,7 @@ Strict constraints enforced by automated tests:
 from __future__ import annotations
 
 import os
+import time
 
 import pandas as pd
 import plotly.express as px
@@ -116,7 +117,7 @@ def _login_view() -> None:
                 submitted = st.form_submit_button(
                     "Sign in",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                 )
         st.caption(
             "Use the seeded demo accounts in local `.env` (`viewer@example.com` or "
@@ -180,11 +181,11 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
                 )
             )
             _style_chart(fig, height=320, y_title="Reviews")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
     with right:
         st.subheader("Top Complaint Types")
-        st.caption("Counts from verified LLM tagging (Jan–Sep 2023, 1–3★).")
+        st.caption("Counts from verified LLM tagging (1–3★: Oct 2022–Sep 2023, plus the 2022 eval sample).")
         top_types = data["top_complaint_types"]
         if not top_types:
             st.info("No complaint tags yet.")
@@ -208,7 +209,7 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
                 yaxis={"title": ""},
                 xaxis={"title": "Tagged reviews"},
             )
-            st.plotly_chart(fig_t, use_container_width=True)
+            st.plotly_chart(fig_t, width="stretch")
 
     st.subheader("Active Alerts Queue")
     f1, f2, f3, f4 = st.columns([1, 1, 1.3, 1.4])
@@ -216,7 +217,7 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
     stat_choice = f2.selectbox(
         "Status", ["All", "open", "approved", "rejected", "needs_evidence", "ticket_created"]
     )
-    hide_cold = f3.checkbox("Hide cold-start (2023-01)", value=False)
+    hide_cold = f3.checkbox("Hide new issues (zero baseline)", value=False)
     search_q = f4.text_input("Search brand / ASIN", placeholder="e.g. Twinings")
 
     alerts = client.list_alerts(
@@ -249,13 +250,13 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
             "Count / Total": f"{a['complaint_count']} / {a['total_reviews']}",
             "Share": f"{a['complaint_share'] * 100:.1f}%",
             "3m Base": f"{a['baseline_avg_count']:.2f}",
-            "Rise": "Cold-start (0 base)" if a["is_cold_start"] else f"+{a['relative_rise'] * 100:.0f}%",
+            "Rise": "New (0 base)" if a["is_cold_start"] else f"+{a['relative_rise'] * 100:.0f}%",
             "Investigation": f"#{a['latest_investigation_id']}" if a.get("latest_investigation_id") else "None",
             "Status": badge(a["status"]),
         }
         for a in alerts
     ]
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
     # Direct Alert -> Investigation action (approver only; enforced server-side)
     with st.container(border=True):
@@ -269,18 +270,35 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
         if not is_approver:
             st.caption("Read-only `viewer` role — running an investigation requires `approver` (403 server-side).")
         if st.button("Investigate Selected Alert", type="primary", disabled=not is_approver):
-            with st.spinner("Retrieving pgvector evidence + FDA records and running Investigator → Checker → Writer..."):
-                try:
-                    res = client.investigate_alert(chosen_alert_id)
-                except APIError as exc:
-                    st.error(f"Investigation failed ({exc.status_code}): {exc.detail}")
-                else:
-                    st.success(
-                        f"Created Investigation #{res['investigation_id']} ({badge(res['outcome'])}) — "
-                        f"retrieved {res['reviews_retrieved']} reviews, {res['matched_recalls']} matched FDA, "
-                        f"{res['contextual_recalls']} contextual-only FDA. Open **Alert Investigation** in the sidebar to review."
-                    )
-                    st.session_state["selected_investigation_id"] = res["investigation_id"]
+            _run_investigation(client, chosen_alert_id)
+
+
+def _run_investigation(client: ControlTowerClient, alert_id: int) -> None:
+    """Queue an investigation and follow it. The job continues even if the user leaves."""
+    try:
+        job = client.investigate_alert(alert_id)
+        if job["already_active"]:
+            st.info("This alert already has an investigation in progress. Following that one.")
+        with st.spinner("Investigating. You can leave this page and the work will continue."):
+            deadline = time.monotonic() + 180
+            job = client.get_job(job["job_id"])
+            while job["status"] in ("queued", "running") and time.monotonic() < deadline:
+                time.sleep(2)
+                job = client.get_job(job["job_id"])
+    except APIError as exc:
+        st.error(f"Could not start the investigation ({exc.status_code}): {exc.detail}")
+        return
+    if job["status"] == "completed":
+        st.session_state["selected_investigation_id"] = job["investigation_id"]
+        st.success(
+            f"Investigation #{job['investigation_id']} is ready. "
+            "Open **Alert Investigation** in the sidebar to review it."
+        )
+    elif job["status"] == "failed":
+        st.error(f"Investigation failed: {job['error_message']}")
+    else:
+        note = f" Last problem: {job['error_message']}" if job["error_message"] else ""
+        st.info(f"Still working. The result will appear under **Alert Investigation**.{note}")
 
 
 def _page_products(client: ControlTowerClient) -> None:
@@ -334,7 +352,7 @@ def _page_products(client: ControlTowerClient) -> None:
             fig.add_bar(x=df["month"], y=df["low_rating_1_2"], name="1–2★ reviews", marker_color=ACCENT_TEAL)
             fig.update_layout(barmode="overlay")
             _style_chart(fig, height=310, y_title="Reviews")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
         else:
             st.info("No monthly history found.")
 
@@ -356,7 +374,7 @@ def _page_products(client: ControlTowerClient) -> None:
             fig_b.update_traces(textposition="outside", cliponaxis=False)
             _style_chart(fig_b, height=310)
             fig_b.update_layout(showlegend=False, hovermode="y unified", yaxis={"title": ""}, xaxis={"title": "Count"})
-            st.plotly_chart(fig_b, use_container_width=True)
+            st.plotly_chart(fig_b, width="stretch")
         else:
             st.info("No LLM complaint tags yet for this product.")
 
@@ -365,7 +383,10 @@ def _page_products(client: ControlTowerClient) -> None:
     if not recalls:
         st.info("No openFDA enforcement records returned for this brand.")
     else:
-        for rec in recalls:
+        contextual = [r for r in recalls if not r["applies_to_product"]]
+        if len(contextual) > 10:
+            st.caption(f"Showing the 10 newest of {len(contextual)} contextual-only records.")
+        for rec in [r for r in recalls if r["applies_to_product"]] + contextual[:10]:
             with st.container(border=True):
                 if rec["applies_to_product"]:
                     st.error(f"✅ **VERIFIED MATCH — applies** | `{rec['source_id']}` | {rec['classification'] or '—'} | {rec['recall_initiation_date'] or '—'}")
@@ -392,13 +413,13 @@ def _page_products(client: ControlTowerClient) -> None:
                 "Contextual FDA": [c["contextual_fda_recalls"] for c in comp],
             }
         )
-        st.dataframe(display_df, use_container_width=True, hide_index=True)
+        st.dataframe(display_df, width="stretch", hide_index=True)
 
         fig_c = go.Figure()
         fig_c.add_bar(name="Tagged complaints", x=display_df["Product"], y=display_df["Tagged Complaints"], marker_color=ACCENT_TEAL)
         fig_c.add_bar(name="Contextual FDA recalls", x=display_df["Product"], y=display_df["Contextual FDA"], marker_color=MUTED_SLATE)
         _style_chart(fig_c, height=260, y_title="Count")
-        st.plotly_chart(fig_c, use_container_width=True)
+        st.plotly_chart(fig_c, width="stretch")
 
 
 def _page_investigations(client: ControlTowerClient, user: dict) -> None:
@@ -500,20 +521,14 @@ def _page_investigations(client: ControlTowerClient, user: dict) -> None:
                 "Record Decision",
                 type="primary",
                 disabled=not is_approver,
-                use_container_width=True,
+                width="stretch",
             )
         if submit and is_approver:
             try:
                 appr = client.submit_decision(chosen_id, decision, comment)
                 st.success(f"Saved {badge(appr['decision'])} (Approval #{appr['approval_id']}).")
                 if decision == "approved" and create_tkt:
-                    tkt = client.create_ticket(
-                        approval_id=appr["approval_id"],
-                        title=rec.get("headline") or f"Action for {inv['parent_asin']}",
-                        body=rec.get("recommended_action") or "Follow up on investigation findings.",
-                        priority=rec.get("urgency") or "medium",
-                        cited_sources=rec.get("cited_sources") or [],
-                    )
+                    tkt = client.create_ticket(approval_id=appr["approval_id"])
                     st.success(f"Ticket #{tkt['ticket_id']} ready (already existed: {tkt['already_existed']}).")
                 st.rerun()
             except APIError as exc:
@@ -561,7 +576,7 @@ def _page_tickets(client: ControlTowerClient) -> None:
                 }
                 for t in tickets
             ]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
     with tab2:
         approvals = client.list_approvals()["items"]
         if not approvals:
@@ -579,7 +594,7 @@ def _page_tickets(client: ControlTowerClient) -> None:
                 }
                 for a in approvals
             ]
-            st.dataframe(pd.DataFrame(rows_a), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows_a), width="stretch", hide_index=True)
 
 
 def _page_briefs(client: ControlTowerClient) -> None:
@@ -642,7 +657,7 @@ def _page_quality(client: ControlTowerClient) -> None:
             )
             _style_chart(fig_q, height=280)
             fig_q.update_layout(hovermode="closest")
-            st.plotly_chart(fig_q, use_container_width=True)
+            st.plotly_chart(fig_q, width="stretch")
         else:
             st.info("No complaint tags yet.")
 
@@ -659,9 +674,30 @@ def _page_quality(client: ControlTowerClient) -> None:
                 }
                 for u in q["llm_usage"]
             ]
-            st.dataframe(pd.DataFrame(usage_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(usage_rows), width="stretch", hide_index=True)
         else:
             st.info("No cached LLM calls recorded yet.")
+
+    spend = q["ai_spend"]
+    st.subheader("AI Spending (Last 30 Days)")
+    st.caption(
+        f"Today: ${spend['today_usd']:.4f} of the ${spend['daily_budget_usd']:.2f} daily budget (UTC). "
+        "Estimated at paid rates. Embedding tokens are approximate."
+    )
+    if spend["last_30_days"]:
+        spend_rows = [
+            {
+                "Task": u["task_name"].replace("_", " ").title(),
+                "Calls": u["calls"],
+                "Input Tokens": f"{u['input_tokens']:,}",
+                "Output Tokens": f"{u['output_tokens']:,}",
+                "Est. Cost (USD)": f"${u['est_cost_usd']:.4f}",
+            }
+            for u in spend["last_30_days"]
+        ]
+        st.dataframe(pd.DataFrame(spend_rows), width="stretch", hide_index=True)
+    else:
+        st.info("No AI calls recorded yet. Calls made before cost tracking was added are not listed.")
 
     st.subheader("Ingestion Runs")
     if q["ingestion_runs"]:
@@ -676,7 +712,7 @@ def _page_quality(client: ControlTowerClient) -> None:
             }
             for r in q["ingestion_runs"]
         ]
-        st.dataframe(pd.DataFrame(ing_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(ing_rows), width="stretch", hide_index=True)
 
     st.subheader("Scheduled Replay Job Runs")
     if q["job_runs"]:
@@ -692,7 +728,7 @@ def _page_quality(client: ControlTowerClient) -> None:
             }
             for j in q["job_runs"]
         ]
-        st.dataframe(pd.DataFrame(job_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(job_rows), width="stretch", hide_index=True)
 
 
 def main() -> None:
@@ -729,7 +765,7 @@ def main() -> None:
         role_icon = "✅" if user["role"] == "approver" else "👀"
         st.markdown(f"**{user['display_name']}**  \n{role_icon} Role: `{user['role']}`")
         st.caption("Data ends Sep 2023")
-        if st.button("Sign out", use_container_width=True):
+        if st.button("Sign out", width="stretch"):
             st.session_state.clear()
             st.rerun()
 

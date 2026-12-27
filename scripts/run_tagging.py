@@ -6,8 +6,8 @@ import argparse
 from datetime import date
 
 from cva.config import get_settings
-from cva.db import apply_schema, get_conn
-from cva.providers.factory import get_llm_provider
+from cva.db import get_conn
+from cva.providers.metering import metered_llm
 from cva.tagging.estimator import estimate_tagging_cost
 from cva.tagging.pipeline import PROMPT_VERSION, fetch_untagged_reviews, tag_reviews
 
@@ -28,9 +28,8 @@ def main() -> None:
     parser.add_argument("--yes", action="store_true", help="Confirm executing >200 reviews after estimate")
     args = parser.parse_args()
 
-    settings = get_settings()
+    settings = get_settings().as_role("worker")
     with get_conn(settings) as conn:
-        apply_schema(conn)
         reviews = fetch_untagged_reviews(
             conn,
             model=settings.llm_model,
@@ -66,7 +65,7 @@ def main() -> None:
             print("\nRefusing to run >200 reviews without --yes after reviewing the estimate above.")
             return
 
-        provider = get_llm_provider(settings, min_interval_seconds=args.min_interval)
+        provider = metered_llm(settings, "tagging", min_interval_seconds=args.min_interval)
         print(f"\nRunning tagging with {provider.name}/{provider.model}...", flush=True)
         summary = tag_reviews(
             conn,

@@ -4,15 +4,41 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from cva.api.app import create_app
-from cva.auth import CurrentUser, create_access_token, hash_password, verify_password
+from cva.auth import create_access_token, hash_password, verify_password
 from cva.mcp_server.tools import ApprovalRequiredError
+from cva.sa_db import get_db_session
 
 _TEST_SECRET = "9f8e7d6c5b4a3210fedcba9876543210abcdef0123456789"
+
+
+@pytest.fixture(autouse=True)
+def _settings():
+    with patch("cva.auth.get_settings") as auth, patch("cva.api.app.get_settings") as api:
+        auth.return_value.jwt_secret = api.return_value.jwt_secret = _TEST_SECRET
+        yield
+
+
+def _client(role: str | None = None, *, token_version: int = 0, **user_fields) -> TestClient:
+    """Client signed in as a user whose current database row has this role."""
+    db = MagicMock()
+    row = {"user_id": 1, "email": "u@example.com", "display_name": "U", "role": role,
+           "is_active": True, "token_version": 0} | user_fields
+    db.get.return_value = SimpleNamespace(**row) if role else None
+    app = create_app()
+    app.dependency_overrides[get_db_session] = lambda: db
+    client = TestClient(app)
+    if role:
+        token = create_access_token(1, token_version=token_version, secret=_TEST_SECRET)
+        client.headers["Authorization"] = f"Bearer {token}"
+    return client
 
 
 def test_scrypt_password_hash_and_verify() -> None:
@@ -43,7 +69,7 @@ def test_streamlit_ui_never_imports_database_layer() -> None:
 
 
 def test_unauthenticated_requests_return_401() -> None:
-    client = TestClient(create_app())
+    client = _client()
     assert client.get("/health").status_code == 200
     assert client.get("/api/overview").status_code == 401
     assert client.get("/api/products").status_code == 401
@@ -57,56 +83,45 @@ def test_unauthenticated_requests_return_401() -> None:
     )
 
 
-def test_viewer_gets_403_on_mutating_approval_and_ticket_endpoints() -> None:
-    viewer = CurrentUser(user_id=1, email="viewer@example.com", display_name="Viewer", role="viewer")
-    token = create_access_token(viewer, secret=_TEST_SECRET)
-    client = TestClient(create_app())
+def test_viewer_gets_403_on_every_mutating_endpoint() -> None:
+    client = _client("viewer")
+    assert client.get("/api/auth/me").status_code == 200
+    for path, body in (
+        ("/api/investigations/1/decisions", {"decision": "approved"}),
+        ("/api/tickets", {"approval_id": 1}),
+        ("/api/alerts/1/investigate", None),
+    ):
+        assert client.post(path, json=body).status_code == 403, path
 
-    with patch("cva.auth.get_settings") as mock_settings:
-        mock_settings.return_value.jwt_secret = _TEST_SECRET
-        headers = {"Authorization": f"Bearer {token}"}
-        assert client.get("/api/auth/me", headers=headers).status_code == 200
-        assert (
-            client.post(
-                "/api/investigations/1/decisions",
-                headers=headers,
-                json={"decision": "approved", "comment": "trying to bypass"},
-            ).status_code
-            == 403
-        )
-        assert (
-            client.post(
-                "/api/tickets",
-                headers=headers,
-                json={"approval_id": 1, "title": "Bypass", "body": "Should fail", "priority": "high"},
-            ).status_code
-            == 403
-        )
+
+def test_access_changes_apply_to_tokens_already_issued() -> None:
+    assert _client("approver").get("/api/auth/me").json()["role"] == "approver"
+    # Same token, but the account has since been disabled or its password changed
+    assert _client("approver", is_active=False).get("/api/auth/me").status_code == 401
+    stale = _client("approver")
+    stale.app.dependency_overrides[get_db_session]().get.return_value.token_version = 1
+    assert stale.get("/api/auth/me").status_code == 401
+
+
+def test_health_reports_database_outage() -> None:
+    client = _client()
+    db = client.app.dependency_overrides[get_db_session]()
+    db.execute.side_effect = OperationalError("SELECT 1", {}, Exception("down"))
+    assert client.get("/health").status_code == 503
+    assert client.get("/health/live").status_code == 200
 
 
 def test_approver_still_blocked_if_approval_record_missing() -> None:
-    approver = CurrentUser(
-        user_id=2, email="approver@example.com", display_name="Approver", role="approver"
-    )
-    token = create_access_token(approver, secret=_TEST_SECRET)
-    client = TestClient(create_app())
-
     with (
-        patch("cva.auth.get_settings") as mock_settings,
-        patch("cva.api.app.get_conn"),
+        patch("cva.api.app.get_pooled_conn"),
         patch(
             "cva.api.app.create_ticket_gated",
             side_effect=ApprovalRequiredError("approval_id=99 does not exist"),
         ),
     ):
-        mock_settings.return_value.jwt_secret = _TEST_SECRET
-        resp = client.post(
-            "/api/tickets",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"approval_id": 99, "title": "Inspect", "body": "Check seal", "priority": "high"},
-        )
-        assert resp.status_code == 403
-        assert "does not exist" in resp.json()["detail"]
+        resp = _client("approver").post("/api/tickets", json={"approval_id": 99})
+    assert resp.status_code == 403
+    assert "does not exist" in resp.json()["detail"]
 
 
 def test_streamlit_ui_has_no_custom_html_css_or_js() -> None:
@@ -122,8 +137,6 @@ def test_streamlit_ui_has_no_custom_html_css_or_js() -> None:
 
 
 def test_validate_jwt_secret_rejects_placeholders_and_short_secrets() -> None:
-    import pytest
-
     from cva.auth import validate_jwt_secret
 
     for bad in ("", "too-short", "change-me-to-a-random-hex-string", "my-super-secret-value-1234567890"):
@@ -132,72 +145,39 @@ def test_validate_jwt_secret_rejects_placeholders_and_short_secrets() -> None:
     validate_jwt_secret(_TEST_SECRET)
 
 
-def test_login_rate_limiter_blocks_after_max_failures() -> None:
-    import pytest
-    from fastapi import HTTPException
-
-    from cva.auth import LoginRateLimiter
-
-    limiter = LoginRateLimiter(max_attempts=3, window_seconds=60.0)
-    for _ in range(3):
-        limiter.check_allowed("ip:user")
-        limiter.record_failure("ip:user")
-    with pytest.raises(HTTPException) as exc:
-        limiter.check_allowed("ip:user")
-    assert exc.value.status_code == 429
-    limiter.reset("ip:user")
-    limiter.check_allowed("ip:user")
-
-
-def test_viewer_gets_403_on_investigate_alert() -> None:
-    viewer = CurrentUser(user_id=1, email="viewer@example.com", display_name="Viewer", role="viewer")
-    token = create_access_token(viewer, secret=_TEST_SECRET)
-    client = TestClient(create_app())
-    with patch("cva.auth.get_settings") as mock_settings:
-        mock_settings.return_value.jwt_secret = _TEST_SECRET
-        resp = client.post(
-            "/api/alerts/1/investigate",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 403
-
-
-def test_investigate_alert_maps_rate_limit_to_429() -> None:
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
-
-    from cva.providers.base import RateLimitError
-    from cva.sa_db import get_db_session
-
-    approver = CurrentUser(
-        user_id=2, email="approver@example.com", display_name="Approver", role="approver"
-    )
-    token = create_access_token(approver, secret=_TEST_SECRET)
-    app = create_app()
-
-    fake_db = MagicMock()
-    fake_db.get.side_effect = [
-        SimpleNamespace(
-            alert_id=66,
-            parent_asin="B09RB75CNL",
-            complaint_type="wrong_missing_item",
-            period_month=__import__("datetime").date(2023, 3, 1),
-        ),
-        SimpleNamespace(parent_asin="B09RB75CNL", title="Twinings Tea", brand="Twinings"),
-    ]
-    app.dependency_overrides[get_db_session] = lambda: (yield fake_db)
-    client = TestClient(app)
-
+@pytest.mark.parametrize("created", [True, False])
+def test_investigate_queues_a_job_without_calling_ai(created: bool) -> None:
+    job = {"job_id": 7, "status": "queued"}
     with (
-        patch("cva.auth.get_settings") as mock_settings,
-        patch("cva.api.app.get_conn"),
-        patch("cva.api.app.get_embedding_provider"),
-        patch("cva.api.app.retrieve_evidence", side_effect=RateLimitError("quota exceeded")),
+        patch("cva.api.app.get_pooled_conn"),
+        patch("cva.api.app.enqueue_investigation", return_value=(job, created)),
     ):
-        mock_settings.return_value.jwt_secret = _TEST_SECRET
-        resp = client.post(
-            "/api/alerts/66/investigate",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-    assert resp.status_code == 429
-    assert "rate limit" in resp.json()["detail"].lower()
+        resp = _client("approver").post("/api/alerts/66/investigate")
+    assert resp.status_code == 202
+    assert resp.json()["job_id"] == 7
+    assert resp.json()["already_active"] is not created
+
+
+def test_page_size_is_capped() -> None:
+    assert _client("viewer").get("/api/alerts?limit=501").status_code == 422
+
+
+def test_ui_explains_timeouts() -> None:
+    import httpx
+
+    from cva.ui.api_client import APIError, ControlTowerClient
+
+    with patch("cva.ui.api_client.httpx.Client") as mock_client:
+        mock_client.return_value.__enter__.return_value.request.side_effect = httpx.ReadTimeout("t")
+        with pytest.raises(APIError, match="still working"):
+            ControlTowerClient("http://x").get_overview()
+
+
+def test_metering_prices_unknown_models_at_the_highest_rate() -> None:
+    from cva.providers.base import TokenUsage
+    from cva.providers.metering import estimate_cost_usd
+
+    usage = TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000)
+    known = estimate_cost_usd("gemini-3.5-flash-lite", usage)
+    assert known == pytest.approx(2.80)
+    assert estimate_cost_usd("brand-new-model", usage) >= known

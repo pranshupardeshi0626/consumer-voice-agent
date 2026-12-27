@@ -8,7 +8,7 @@ Matched and contextual-only recalls are ALWAYS separated so agents never conflat
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import psycopg
@@ -70,6 +70,7 @@ def search_similar_reviews(
     parent_asin: str | None = None,
     complaint_type: str | None = None,
     as_of_month: date | None = None,
+    since_month: date | None = None,
     prompt_version: str | None = None,
     tag_model: str | None = None,
     top_k: int = 8,
@@ -99,6 +100,9 @@ def search_similar_reviews(
     if as_of_month is not None:
         clauses.append("r.review_month <= %s")
         params.append(as_of_month)
+    if since_month is not None:
+        clauses.append("r.review_month >= %s")
+        params.append(since_month)
 
     params.append(vec_lit)
     params.append(top_k)
@@ -205,11 +209,20 @@ def retrieve_evidence(
     embedding_provider: EmbeddingProvider,
     complaint_type: str | None = None,
     as_of_month: date | None = None,
+    since_month: date | None = None,
     prompt_version: str | None = None,
     tag_model: str | None = None,
     top_k: int = 8,
 ) -> EvidenceBundle:
-    """Gather cited pgvector reviews + strictly-separated FDA recall links."""
+    """Gather cited pgvector reviews + strictly-separated FDA recall links.
+
+    Reviews are limited to since_month..as_of_month. Recalls count through the end of as_of_month.
+    """
+    recall_cutoff = (
+        (as_of_month.replace(day=1) + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+        if as_of_month
+        else None
+    )
     reviews = search_similar_reviews(
         conn,
         query=query,
@@ -217,6 +230,7 @@ def retrieve_evidence(
         parent_asin=parent_asin,
         complaint_type=complaint_type,
         as_of_month=as_of_month,
+        since_month=since_month,
         prompt_version=prompt_version,
         tag_model=tag_model,
         top_k=top_k,
@@ -224,7 +238,7 @@ def retrieve_evidence(
     matched, contextual = get_product_recalls(
         conn,
         parent_asin=parent_asin,
-        as_of_date=as_of_month,
+        as_of_date=recall_cutoff,
     )
     return EvidenceBundle(
         parent_asin=parent_asin,
