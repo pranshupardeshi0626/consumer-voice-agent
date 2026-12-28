@@ -13,9 +13,11 @@ Built on 14.3 million real Amazon reviews with Python, FastAPI, PostgreSQL + pgv
 * **Large-scale ingestion:** streams `14.3M` raw reviews, picks `30` products, and stores `149,692` cleaned, deduplicated reviews without keeping user IDs.
 * **AI output is checked by code:** a complaint counts as verified only if its quote appears word for word in the review. `99.3%` of `2,444` tagged complaints passed.
 * **Detection without AI:** plain code finds spikes and an exact statistical test flags those that may be chance. It marked `9` of `14` spike alerts as weak.
-* **Guarded multi-agent investigations:** Investigator, Checker, and Writer agents must cite real reviews and FDA records. Code removes invented citations and recall claims.
+* **Guarded 3-agent investigations:** Investigator, Checker, and Writer agents turn complaint spikes into action drafts. They must cite real reviews and FDA records. Code removes invented citations and recall claims.
+* **Corrected its own results:** incomplete baseline data was inflating alerts, and only `10` of `28` early spikes held up. Data-coverage rules now prevent this.
 * **Photo evidence:** a vision model inspects customer photos without seeing the review text, so agreement between the two means something.
 * **Human approval enforced at four levels,** from the API to a PostgreSQL trigger, with separate limited database logins for each service.
+* **Tested against prompt injection:** review text is marked as untrusted data, and the AI agents have no way to approve anything.
 * **Low, capped cost:** recent investigations cost `$0.003–$0.006` each at paid rates, and all AI calls stop at a daily budget.
 * **Tested like production code:** `174` automated tests, including real PostgreSQL, plus dependency audits and a full Docker startup in CI.
 
