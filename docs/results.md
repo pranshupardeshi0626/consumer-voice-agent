@@ -50,7 +50,24 @@ The tagging prompt was tried on `18` short test sentences in Spanish, French, Ge
 `120` real Amazon reviews of `3` other products were imported into a copy of the database with live AI. All `23` low-star reviews were tagged with verified quotes and embedded, and `3` alerts were raised, in `12` seconds.
 
 ## Tagging Accuracy
-Not tested yet. A `200`-review sample is being labeled by a person, and scores will be published once those labels are checked. The quote check shows that a quote exists in the review, not that the complaint type is right.
+The project owner labeled `199` low-star reviews by hand without seeing the AI's answers. The AI picked the same complaint type on `162` of them. With this sample size, the true accuracy is probably between `75%` and `86%` (95% Wilson interval). The prompt and the baseline were not tuned before scoring.
+
+| Model | Accuracy | Macro precision | Macro recall | Macro F1 |
+| :--- | ---: | ---: | ---: | ---: |
+| `gemini-3.5-flash-lite` (prompt `v1.0`) | **`0.814`** | `0.773` | `0.742` | **`0.713`** |
+| Keyword baseline | `0.628` | `0.527` | `0.514` | `0.478` |
+
+| Complaint type | Human labels | AI picks | Precision | Recall | F1 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `safety_illness` | `6` | `10` | `0.400` | `0.667` | `0.500` |
+| `expired_stale` | `15` | `17` | `0.824` | `0.933` | `0.875` |
+| `packaging_damage` | `33` | `32` | `0.875` | `0.849` | `0.862` |
+| `quality_taste` | `96` | `97` | `0.897` | `0.906` | `0.901` |
+| `wrong_missing_item` | `18` | `31` | `0.581` | `1.000` | `0.735` |
+| `other_complaint` | `21` | `6` | `0.833` | `0.238` | `0.370` |
+| `no_complaint` | `10` | `6` | `1.000` | `0.600` | `0.750` |
+
+Severity matched the human label on only `42.4%` of the `198` reviews with a severity label, so it is a rough guide. One of the `200` sampled reviews was left unlabeled.
 
 ## Real Bugs Caught & Fixed During Live Testing
 1. **Gemini `response_schema` rejected `additionalProperties: false`:** Switched to `response_json_schema` while preserving strict local Pydantic `extra="forbid"` validation.
@@ -62,8 +79,8 @@ Not tested yet. A `200`-review sample is being labeled by a person, and scores w
 
 ## Honest Limitations
 1. **Historical cutoff (September 2023):** Data ends `2023-09-07`, and review volume drops >50% after March 2023 (`1,355` in Mar → `609` in Apr → `142` in Aug → `5` in Sep). Not live monitoring.
-2. **Tagging accuracy is not tested yet:** complaint types and severities come from the AI and may be wrong, so alert counts may change.
-3. **Safety alerts are deliberately noisy:** every tagged `safety_illness` report raises an alert, so false alarms are expected. Treat them as a review queue, not confirmed incidents.
+2. **Small test set and weak spots:** one person labeled `199` reviews, so agreement between people is unknown. The AI picks `wrong_missing_item` too often, misses most `other_complaint` reviews, and has only `6` safety examples to be judged on. Severity is unreliable.
+3. **Safety alerts are deliberately noisy:** every tagged `safety_illness` report raises an alert, and only `4` of the `10` reviews the AI marked as safety in the test set were labeled that way by a person. Treat them as a review queue, not confirmed incidents.
 4. **`4–5★` reviews untagged:** No `4–5★` reviews are tagged, which can miss defects buried inside mixed high-rating reviews.
 5. **Metadata quirks:** `Crystal Light` title is URL-encoded in Amazon's raw metadata; legal brand variants (`Haribo` vs `Haribo of America, Inc.`) were treated separately during selection; `355` rows share exact `(parent_asin, date, lower(text))`.
 6. **No SSO or MFA:** accounts are email and password only. Everyone using the web UI shares its address, so the per-address login limit applies to them together.

@@ -12,6 +12,7 @@ Built on 14.3 million real Amazon reviews with Python, FastAPI, PostgreSQL + pgv
 
 * **Large-scale ingestion:** streams `14.3M` raw reviews, picks `30` products, and stores `149,692` cleaned, deduplicated reviews without keeping user IDs.
 * **AI output is checked by code:** a complaint counts as verified only if its quote appears word for word in the review. `99.3%` of `2,444` tagged complaints passed.
+* **Measured against human labels:** `81.4%` accuracy at picking the complaint type on `199` hand-labeled reviews, compared with `62.8%` for a keyword baseline.
 * **Detection without AI:** plain code finds spikes and an exact statistical test flags those that may be chance. It marked `9` of `14` spike alerts as weak.
 * **Guarded 3-agent investigations:** Investigator, Checker, and Writer agents turn complaint spikes into action drafts. They must cite real reviews and FDA records. Code removes invented citations and recall claims.
 * **Corrected its own results:** incomplete baseline data was inflating alerts, and only `10` of `28` early spikes held up. Data-coverage rules now prevent this.
@@ -102,11 +103,12 @@ flowchart LR
 | Reviews processed / stored | `14,318,520` / `149,692` |
 | Tagged reviews | `2,509`, of which `2,444` are complaints |
 | Complaints with a word-for-word verified quote | `2,427` of `2,444` (`99.3%`) |
+| Complaint-type accuracy on `199` hand-labeled reviews | `81.4%`, compared with `62.8%` for a keyword baseline (macro F1 `0.713` and `0.478`) |
 | Alerts under current rules | `14` spikes (`2` strong, `3` moderate, `9` weak) and `68` safety reports |
 | Products checked against openFDA | `30` of `30`, with `1` product-line match |
 | Photos showing a problem that match the written complaint | `39` of `55` (agreement, not accuracy) |
 
-See [measured results and limitations](docs/results.md) for the full tables, methods, and known weak spots. The main limits are that tagging accuracy has not been tested yet, safety alerts are noisy, and the data is historical.
+See [measured results and limitations](docs/results.md) for the full tables, methods, and known weak spots. The main limits are a small test set labeled by one person, weak results on some complaint types, noisy safety alerts, and historical data.
 
 ## Quick Start
 
