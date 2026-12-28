@@ -103,9 +103,8 @@ flowchart LR
 | Alerts under current rules | `14` spikes (`2` strong, `3` moderate, `9` weak) and `68` safety reports |
 | Products checked against openFDA | `30` of `30`, with `1` product-line match |
 | Photos showing a problem that match the written complaint | `39` of `55` (agreement, not accuracy) |
-| Tagging accuracy, **provisional** | `81.4%` against `62.8%` for a keyword baseline (`n=199`, human labels still being checked) |
 
-See [measured results and limitations](docs/results.md) for the full tables, methods, and known weak spots. The main limits are small evaluation samples, noisy safety alerts, and historical data.
+See [measured results and limitations](docs/results.md) for the full tables, methods, and known weak spots. The main limits are that tagging accuracy has not been tested yet, safety alerts are noisy, and the data is historical.
 
 ## Quick Start
 

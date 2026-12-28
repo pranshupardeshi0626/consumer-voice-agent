@@ -16,7 +16,6 @@ Everything here is a historical replay of Amazon reviews that end in September 2
 | `investigations` | `5` | `#3`–`#5` ran under `r1.1`, citing only reviews from the alert month, for `$0.0025`, `$0.0061` (with `4` photo checks), and `$0.0034` (with `2`). The first two ran under older rules: for alert `#66`, only `2` of `8` cited reviews were from the alert month |
 | `review_photos` | `381` | Links for all `263` tagged complaint reviews that have photos. `6` have been checked so far, during investigations `#4` and `#5` |
 | `weekly_briefs` / `job_runs` | `44` / `33` | Jan–Sep 2023 replay (`b1.1`; `44` older `b1.0` briefs kept). Rerunning the replay added `0` alerts and `0` briefs |
-| Tagging accuracy (`n=199`, **provisional**) | **`81.4%`** (Macro F1 **`0.713`**) | Human labels are still being checked, so this may change. Beats `keyword_regex_baseline` (`62.8%`, Macro F1 `0.478`); `98.5%` quotes verified, `42.4%` exact severity match (see breakdown below) |
 | Automated tests & lint | `174 passed` / clean | Includes tests against real PostgreSQL: imports, photo checks, Slack delivery, alert feedback, approval gate, database roles, job queue, budget cap, login limits, baseline coverage, and evidence dates |
 
 ## Correction: Earlier Spike Alerts Were Overstated
@@ -50,28 +49,8 @@ The tagging prompt was tried on `18` short test sentences in Spanish, French, Ge
 ## Live Import Check
 `120` real Amazon reviews of `3` other products were imported into a copy of the database with live AI. All `23` low-star reviews were tagged with verified quotes and embedded, and `3` alerts were raised, in `12` seconds.
 
-## Tagging Evaluation (Provisional, `n=199`)
-
-> **Provisional:** the project owner is still checking the human labels, so every score in this section may change.
-
-Scored against `199/200` labeled reviews (`1` blank row skipped, `0` invalid, no prompt or baseline tuning before scoring) using `gemini-3.5-flash-lite` (`prompt_version=v1.0`):
-
-| Model | Accuracy | Macro-P | Macro-R | Macro-F1 |
-| :--- | ---: | ---: | ---: | ---: |
-| `gemini-3.5-flash-lite` | **`0.814`** | **`0.773`** | **`0.742`** | **`0.713`** |
-| `keyword_regex_baseline` | `0.628` | `0.527` | `0.514` | `0.478` |
-
-* **Quote verified rate (eval set):** `0.985` | **Severity exact match (`198` labeled):** `0.424`
-
-| `complaint_type` | Support | Predicted | Precision | Recall | F1 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `safety_illness` | `6` | `10` | `0.400` | `0.667` | `0.500` |
-| `expired_stale` | `15` | `17` | `0.824` | `0.933` | `0.875` |
-| `packaging_damage` | `33` | `32` | `0.875` | `0.849` | `0.862` |
-| `quality_taste` | `96` | `97` | `0.897` | `0.906` | `0.901` |
-| `wrong_missing_item` | `18` | `31` | `0.581` | `1.000` | `0.735` |
-| `other_complaint` | `21` | `6` | `0.833` | `0.238` | `0.370` |
-| `no_complaint` | `10` | `6` | `1.000` | `0.600` | `0.750` |
+## Tagging Accuracy
+Not tested yet. A `200`-review sample is being labeled by a person, and scores will be published once those labels are checked. The quote check shows that a quote exists in the review, not that the complaint type is right.
 
 ## Real Bugs Caught & Fixed During Live Testing
 1. **Gemini `response_schema` rejected `additionalProperties: false`:** Switched to `response_json_schema` while preserving strict local Pydantic `extra="forbid"` validation.
@@ -83,8 +62,8 @@ Scored against `199/200` labeled reviews (`1` blank row skipped, `0` invalid, no
 
 ## Honest Limitations
 1. **Historical cutoff (September 2023):** Data ends `2023-09-07`, and review volume drops >50% after March 2023 (`1,355` in Mar → `609` in Apr → `142` in Aug → `5` in Sep). Not live monitoring.
-2. **Provisional eval, small sample & known class weaknesses (`n=199`):** The labels are still being checked. `safety_illness` has only `6` labeled examples (`F1=0.500`, wide uncertainty), `other_complaint` has low recall (`0.238`) because mixed/size/price complaints spill into `quality_taste` or `wrong_missing_item`, `wrong_missing_item` over-predicts (`P=0.581`), and exact severity agreement is `42.4%` (subjective boundary between `low`/`medium`/`high`/`critical`). `1` of `200` rows remained blank.
-3. **Safety alerts are deliberately noisy:** every tagged `safety_illness` report raises an alert, but the tagger's provisional precision on that class is only `0.40` (`n=6` labeled). Treat them as a review queue, not confirmed incidents.
+2. **Tagging accuracy is not tested yet:** complaint types and severities come from the AI and may be wrong, so alert counts may change.
+3. **Safety alerts are deliberately noisy:** every tagged `safety_illness` report raises an alert, so false alarms are expected. Treat them as a review queue, not confirmed incidents.
 4. **`4–5★` reviews untagged:** No `4–5★` reviews are tagged, which can miss defects buried inside mixed high-rating reviews.
 5. **Metadata quirks:** `Crystal Light` title is URL-encoded in Amazon's raw metadata; legal brand variants (`Haribo` vs `Haribo of America, Inc.`) were treated separately during selection; `355` rows share exact `(parent_asin, date, lower(text))`.
 6. **No SSO or MFA:** accounts are email and password only. Everyone using the web UI shares its address, so the per-address login limit applies to them together.
