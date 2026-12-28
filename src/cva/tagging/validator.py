@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from cva.tagging.schemas import BatchTagResponse, ReviewTagItem, ValidatedTag
 
@@ -10,7 +11,8 @@ _WS_RE = re.compile(r"\s+")
 
 
 def _norm_ws(text: str) -> str:
-    return _WS_RE.sub(" ", text).strip()
+    # The same accented letter can be stored in two ways
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text)).strip()
 
 
 def validate_single_tag(
@@ -42,7 +44,8 @@ def validate_single_tag(
     severity = item.severity if item.severity != "none" else "low"
     severity_note = "bumped_severity_none_to_low" if item.severity == "none" else None
 
-    if not raw_quote or len(raw_quote) < 3:
+    # Two characters can be a full word in Chinese or Japanese
+    if not raw_quote or len(raw_quote) < (3 if raw_quote.isascii() else 2):
         return ValidatedTag(
             review_id=item.review_id,
             complaint_type=item.complaint_type,

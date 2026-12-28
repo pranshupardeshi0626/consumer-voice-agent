@@ -90,6 +90,8 @@ def format_evidence_for_prompt(bundle: EvidenceBundle) -> str:
         body = f"Title: {r.title}\nText: {r.text}"
         if r.exact_quote and r.quote_verified:
             body += f"\nVerified quote: {r.exact_quote}"
+        for note in r.photo_notes:
+            body += f"\nCustomer photo (AI description, may be wrong): {note}"
         lines.append(header)
         lines.append(wrap_untrusted_text("review", body))
         lines.append("")

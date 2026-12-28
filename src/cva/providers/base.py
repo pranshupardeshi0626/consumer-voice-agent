@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel
+
+Image = tuple[bytes, str]  # Data and MIME type
 
 
 class ProviderError(RuntimeError):
@@ -38,6 +41,7 @@ class LLMProvider(Protocol):
         user_prompt: str,
         response_schema: type[BaseModel],
         temperature: float = 0.0,
+        images: Sequence[Image] = (),
     ) -> tuple[str, TokenUsage]:
         """Return (raw_json_string, token_usage) conforming to response_schema."""
         ...

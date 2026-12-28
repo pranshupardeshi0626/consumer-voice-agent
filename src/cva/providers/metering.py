@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 
 from pydantic import BaseModel
 
 from cva.config import Settings
 from cva.db import get_conn
-from cva.providers.base import EmbeddingProvider, LLMProvider, ProviderError, TokenUsage
+from cva.providers.base import EmbeddingProvider, Image, LLMProvider, ProviderError, TokenUsage
 from cva.providers.factory import get_embedding_provider, get_llm_provider
 from cva.tagging.estimator import EMBEDDING_PRICING_PER_1M, MODEL_PRICING_PER_1M
 
@@ -83,6 +84,7 @@ class MeteredLLM:
         user_prompt: str,
         response_schema: type[BaseModel],
         temperature: float = 0.0,
+        images: Sequence[Image] = (),
     ) -> tuple[str, TokenUsage]:
         self.meter.check_budget()
         started = time.monotonic()
@@ -91,6 +93,7 @@ class MeteredLLM:
             user_prompt=user_prompt,
             response_schema=response_schema,
             temperature=temperature,
+            images=images,
         )
         self.meter.record(self.name, self.model, usage, started)
         return raw, usage

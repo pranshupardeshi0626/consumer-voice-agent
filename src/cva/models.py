@@ -107,6 +107,7 @@ class Alert(Base):
     baseline_avg_count: Mapped[float] = mapped_column(Float, nullable=False)
     relative_rise: Mapped[float | None] = mapped_column(Float)
     share_delta: Mapped[float] = mapped_column(Float, nullable=False)
+    p_value: Mapped[float | None] = mapped_column(Float)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

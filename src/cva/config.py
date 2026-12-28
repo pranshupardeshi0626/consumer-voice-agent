@@ -68,6 +68,9 @@ class Settings(BaseSettings):
     alert_safety_min_count: int = Field(default=1, ge=1)
     alert_min_tag_coverage: float = Field(default=0.95, ge=0.0, le=1.0)
 
+    # Customer photos are only downloaded from these hosts (comma-separated)
+    photo_allowed_hosts: str = "m.media-amazon.com,images-na.ssl-images-amazon.com"
+
     # Integrations. Each stays off until its values are set.
     webhook_secret: str = ""
     slack_webhook_url: str = ""

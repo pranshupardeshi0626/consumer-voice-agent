@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from cva.detection.engine import (
     DetectionConfig,
     compute_monthly_metrics,
     evaluate_alerts,
+    fisher_p_value,
     shift_month,
 )
 
@@ -125,3 +128,20 @@ def test_single_safety_report_alerts_even_without_a_baseline() -> None:
     )
     alerts = evaluate_alerts(metrics, DetectionConfig())
     assert [a.alert_severity for a in alerts] == ["high"]
+
+
+def test_exact_test_separates_real_spikes_from_small_number_noise() -> None:
+    # Expected values from scipy.stats.fisher_exact(..., alternative="greater")
+    assert fisher_p_value(21, 128, 21, 374) == pytest.approx(0.000308, abs=1e-6)
+    assert fisher_p_value(15, 54, 25, 104) == pytest.approx(0.371, abs=1e-3)
+    assert fisher_p_value(5, 5, 0, 0) == 1.0  # Nothing to compare with
+    spike = _spike({("P1", date(y, m, 1)): 1.0 for y, m in ((2022, 10), (2022, 11), (2022, 12), (2023, 1))})
+    assert spike[0].p_value < 0.001
+
+
+def test_safety_reports_are_not_judged_by_the_exact_test() -> None:
+    metrics = compute_monthly_metrics(
+        totals_by_product_month={("P1", date(2023, 3, 1)): (500, 3)},
+        counts_by_key={("P1", date(2023, 3, 1), "safety_illness"): 1},
+    )
+    assert evaluate_alerts(metrics, DetectionConfig())[0].p_value is None

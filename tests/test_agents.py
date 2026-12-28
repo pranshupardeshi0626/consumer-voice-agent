@@ -35,6 +35,7 @@ class ScriptedLLM:
         user_prompt: str,
         response_schema: type[BaseModel],
         temperature: float = 0.0,
+        images=(),
     ) -> tuple[str, TokenUsage]:
         self.prompts_seen.append(user_prompt)
         payload = self._responses.pop(0)

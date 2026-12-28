@@ -22,7 +22,7 @@ MAX_ROWS = 10_000
 MAX_BYTES = 10 * 1024 * 1024
 SIGNATURE_MAX_AGE_SECONDS = 300
 REQUIRED_COLUMNS = ("product_id", "product_title", "review_date", "rating", "review_text")
-OPTIONAL_COLUMNS = ("brand", "upc", "review_title", "external_id", "verified_purchase")
+OPTIONAL_COLUMNS = ("brand", "upc", "review_title", "external_id", "verified_purchase", "photo_urls")
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Only clearly formatted phone numbers, so lot numbers and UPCs stay readable
@@ -54,6 +54,19 @@ class ReviewIn(BaseModel):
     review_title: str = Field(default="", max_length=500)
     external_id: str | None = Field(default=None, max_length=200)
     verified_purchase: bool = False
+    photo_urls: list[str] = Field(default_factory=list, max_length=3)
+
+    @field_validator("photo_urls", mode="before")
+    @classmethod
+    def _split_links(cls, value: Any) -> Any:
+        return value.split() if isinstance(value, str) else value
+
+    @field_validator("photo_urls", mode="after")
+    @classmethod
+    def _https_links(cls, value: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"https://\S{4,1000}", url) for url in value):
+            raise ValueError("must be https:// links separated by spaces")
+        return value
 
     @field_validator("product_title", "brand", mode="after")
     @classmethod
@@ -190,6 +203,7 @@ def store_reviews(
             "body": r.review_text,
             "day": r.review_date.isoformat(),
             "verified": r.verified_purchase,
+            "photos": r.photo_urls,
         }
         for r in parsed.rows
     ]
@@ -216,14 +230,24 @@ def store_reviews(
     conn.execute(
         """
         INSERT INTO reviews (dedup_key, parent_asin, asin, rating, title, text, review_ts_ms,
-                             review_at, review_month, verified_purchase, source, import_batch_id)
+                             review_at, review_month, verified_purchase, has_images, image_count,
+                             source, import_batch_id)
         SELECT key, product, product, rating, title, body,
                (EXTRACT(EPOCH FROM day::timestamp AT TIME ZONE 'UTC') * 1000)::bigint,
-               day::timestamp AT TIME ZONE 'UTC', date_trunc('month', day)::date, verified, %s, %s
+               day::timestamp AT TIME ZONE 'UTC', date_trunc('month', day)::date, verified,
+               jsonb_array_length(photos) > 0, jsonb_array_length(photos), %s, %s
         FROM jsonb_to_recordset(%s) AS r(key TEXT, product TEXT, rating REAL, title TEXT,
-                                         body TEXT, day DATE, verified BOOLEAN)
+                                         body TEXT, day DATE, verified BOOLEAN,
+                                         photos JSONB)
         ON CONFLICT (dedup_key) DO NOTHING
         """,
         (source, batch_id, Jsonb(payload)),
+    )
+    conn.execute(
+        "INSERT INTO review_photos (review_id, url)"
+        " SELECT r.review_id, url FROM jsonb_to_recordset(%s) AS p(key TEXT, photos JSONB)"
+        " JOIN reviews r ON r.dedup_key = p.key AND r.import_batch_id = %s"
+        " CROSS JOIN LATERAL jsonb_array_elements_text(p.photos) AS url ON CONFLICT DO NOTHING",
+        (Jsonb([p for p in payload if p["photos"]]), batch_id),
     )
     return {"batch_id": batch_id, "inserted": inserted, "duplicates": len(parsed.rows) - inserted}

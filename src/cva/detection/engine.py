@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from math import comb
 from typing import Any
 
 import psycopg
@@ -66,6 +67,8 @@ class MonthlyMetricRow:
     baseline_avg_share: float
     relative_rise: float | None
     share_delta: float
+    # Fisher exact test: chance of a complaint share this high if nothing had changed
+    p_value: float = 1.0
     # False when this month or any baseline month is under-tagged (its zeros are not real zeros)
     baseline_complete: bool = True
 
@@ -85,6 +88,7 @@ class AlertCandidate:
     relative_rise: float | None
     share_delta: float
     thresholds: dict[str, Any]
+    p_value: float | None = None
 
 
 @dataclass
@@ -102,6 +106,19 @@ def shift_month(d: date, delta_months: int) -> date:
     total = d.year * 12 + (d.month - 1) + delta_months
     year, month_idx = divmod(total, 12)
     return date(year, month_idx + 1, 1)
+
+
+def fisher_p_value(count: int, total: int, base_count: int, base_total: int) -> float:
+    """One-sided Fisher exact test that this month's complaint share is above the baseline's.
+
+    Exact at any sample size, unlike a percentage rise, which looks dramatic on small counts.
+    """
+    everyone, complaints = total + base_total, count + base_count
+    worse = sum(
+        comb(complaints, k) * comb(everyone - complaints, total - k)
+        for k in range(count, min(total, complaints) + 1)
+    )
+    return worse / comb(everyone, total)
 
 
 def classify_alert_severity(
@@ -154,12 +171,14 @@ def compute_monthly_metrics(
         # True trailing N calendar months: [m-1, m-2, ..., m-N]
         prev_counts: list[int] = []
         prev_shares: list[float] = []
+        prev_total = 0
         for k in range(1, baseline_months + 1):
             prev_m = shift_month(period_month, -k)
             p_count = counts_by_key.get((asin, prev_m, complaint_type), 0)
             p_total, _ = totals_by_product_month.get((asin, prev_m), (0, 0))
             p_share = (p_count / p_total) if p_total > 0 else 0.0
             prev_counts.append(p_count)
+            prev_total += p_total
             prev_shares.append(p_share)
 
         base_avg_count = sum(prev_counts) / baseline_months
@@ -191,6 +210,7 @@ def compute_monthly_metrics(
                 baseline_avg_share=round(base_avg_share, 6),
                 relative_rise=round(relative_rise, 4) if relative_rise is not None else None,
                 share_delta=round(share_delta, 6),
+                p_value=fisher_p_value(count, total_reviews, sum(prev_counts), prev_total),
                 baseline_complete=baseline_complete,
             )
         )
@@ -245,6 +265,7 @@ def evaluate_alerts(
                 relative_rise=m.relative_rise,
                 share_delta=m.share_delta,
                 thresholds=config.to_dict(),
+                p_value=None if m.complaint_type == SAFETY_TYPE else m.p_value,
             )
         )
     return alerts
@@ -436,8 +457,8 @@ def run_detection(
                     parent_asin, complaint_type, period_month, rule_version,
                     alert_severity, complaint_count, total_reviews, complaint_share,
                     baseline_avg_count, baseline_avg_share, relative_rise, share_delta,
-                    thresholds_json
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    thresholds_json, p_value
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (parent_asin, complaint_type, period_month, rule_version)
                 DO UPDATE SET
                     alert_severity = EXCLUDED.alert_severity,
@@ -447,8 +468,10 @@ def run_detection(
                     baseline_avg_count = EXCLUDED.baseline_avg_count,
                     baseline_avg_share = EXCLUDED.baseline_avg_share,
                     relative_rise = EXCLUDED.relative_rise,
-                    share_delta = EXCLUDED.share_delta
+                    share_delta = EXCLUDED.share_delta,
+                    p_value = EXCLUDED.p_value
                 WHERE alerts.complaint_count <> EXCLUDED.complaint_count
+                   OR alerts.p_value IS DISTINCT FROM EXCLUDED.p_value
                 RETURNING (xmax = 0) AS inserted
                 """,
                 (
@@ -465,6 +488,7 @@ def run_detection(
                     a.relative_rise,
                     a.share_delta,
                     Jsonb(a.thresholds),
+                    a.p_value,
                 ),
             )
             row = cur.fetchone()

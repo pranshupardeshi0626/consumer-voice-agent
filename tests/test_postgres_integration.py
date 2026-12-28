@@ -299,6 +299,21 @@ def test_job_saves_its_investigation_and_links_the_alert(conn, settings, alert) 
     assert row == {"alert_id": alert}
 
 
+@pytest.mark.parametrize(("p_value", "warned"), [(0.37, True), (0.001, False), (None, False)])
+def test_reports_on_weak_spikes_say_they_may_be_chance(
+    conn, settings, alert, p_value, warned
+) -> None:
+    conn.execute("UPDATE alerts SET p_value = %s WHERE alert_id = %s", (p_value, alert))
+    jobs.enqueue_investigation(conn, alert_id=alert, requested_by="a")
+    conn.commit()
+    assert jobs.run_job(settings, jobs.claim_job(conn, "w"), _providers(_FakeLLM())) == "completed"
+    caveats = conn.execute(
+        "SELECT recommendation_json->'caveats' AS c FROM investigations WHERE alert_id = %s",
+        (alert,),
+    ).fetchone()["c"]
+    assert any("about 37%" in c for c in caveats) is warned
+
+
 def test_rate_limit_retries_once_then_fails_with_a_safe_message(conn, settings, alert) -> None:
     job, _ = jobs.enqueue_investigation(conn, alert_id=alert, requested_by="a")
     conn.commit()

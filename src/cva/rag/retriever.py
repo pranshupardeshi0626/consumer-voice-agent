@@ -31,6 +31,7 @@ class ReviewEvidence(BaseModel):
     exact_quote: str | None = None
     quote_verified: bool | None = None
     similarity: float
+    photo_notes: list[str] = Field(default_factory=list)
 
 
 class RecallEvidence(BaseModel):

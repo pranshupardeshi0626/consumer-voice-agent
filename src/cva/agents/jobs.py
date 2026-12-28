@@ -14,6 +14,7 @@ from typing import Any
 import psycopg
 
 from cva.agents.graph import build_investigation_graph
+from cva.agents.photos import add_photo_evidence
 from cva.agents.store import save_investigation
 from cva.config import Settings
 from cva.db import get_conn
@@ -27,6 +28,7 @@ from cva.tagging.pipeline import PROMPT_VERSION
 LEASE_SECONDS = 120
 HEARTBEAT_SECONDS = 30
 RETRY_DELAY_SECONDS = 60
+WEAK_SIGNAL_P = 0.05  # At or above this, a spike may be chance
 
 logger = get_json_logger("cva.worker")
 Job = dict[str, Any]
@@ -133,7 +135,8 @@ def _investigate(
     conn: psycopg.Connection, alert_id: int, settings: Settings, emb: Any, llm: Any
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     alert = conn.execute(
-        "SELECT a.alert_id, a.parent_asin, a.complaint_type, a.period_month, p.title, p.brand"
+        "SELECT a.alert_id, a.parent_asin, a.complaint_type, a.period_month, a.p_value,"
+        " p.title, p.brand"
         " FROM alerts a JOIN products p USING (parent_asin) WHERE a.alert_id = %s",
         (alert_id,),
     ).fetchone()
@@ -150,6 +153,9 @@ def _investigate(
         top_k=8,
     )
     conn.commit()  # Do not hold a transaction open during slow AI calls
+    bundle = add_photo_evidence(
+        conn, bundle, product_title=alert["title"], llm=llm, settings=settings
+    )
     state = build_investigation_graph(llm).invoke(
         {
             "product_title": alert["title"],
@@ -165,6 +171,13 @@ def _investigate(
             "trace": [],
         }
     )
+    p_value = alert["p_value"]
+    if p_value is not None and p_value >= WEAK_SIGNAL_P and state.get("writer_output"):
+        # Added by code, so the AI cannot leave it out
+        state["writer_output"].setdefault("caveats", []).append(
+            f"The rise itself may be chance: one this large would happen about {p_value:.0%} of"
+            " the time even if nothing had changed."
+        )
     return alert, state
 
 

@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import random
 import time
+from collections.abc import Sequence
 
 from openai import OpenAI
 from pydantic import BaseModel
 
-from cva.providers.base import EmptyReplyError, ProviderError, RateLimitError, TokenUsage
+from cva.providers.base import (
+    EmptyReplyError,
+    Image,
+    ProviderError,
+    RateLimitError,
+    TokenUsage,
+)
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -77,7 +85,14 @@ class OpenAILLMProvider:
         user_prompt: str,
         response_schema: type[BaseModel],
         temperature: float = 0.0,
+        images: Sequence[Image] = (),
     ) -> tuple[str, TokenUsage]:
+        content: list[dict] = [{"type": "text", "text": user_prompt}]
+        for data, mime in images:
+            encoded = base64.b64encode(data).decode()
+            content.append(
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+            )
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             self._pace()
@@ -87,7 +102,7 @@ class OpenAILLMProvider:
                     temperature=temperature,
                     messages=[
                         {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
+                        {"role": "user", "content": content},
                     ],
                     response_format=response_schema,
                 )

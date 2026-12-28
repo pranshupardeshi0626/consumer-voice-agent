@@ -45,6 +45,8 @@ STATUS_BADGES = {
     "none": "—",
 }
 
+CHART_CONFIG = {"displayModeBar": False}
+
 IMPORT_TEMPLATE = (
     "product_id,product_title,brand,upc,review_date,rating,review_title,review_text,external_id\n"
 )
@@ -70,6 +72,15 @@ def human_complaint(value: str | None) -> str:
     if not value:
         return "—"
     return COMPLAINT_LABELS.get(value, value.replace("_", " ").title())
+
+
+def signal_strength(p_value: float | None) -> str:
+    """Plain-language label for how unlikely a spike is to be chance."""
+    if p_value is None:
+        return "Review every report"
+    if p_value < 0.01:
+        return "Strong"
+    return "Moderate" if p_value < 0.05 else "Weak, may be chance"
 
 
 def _style_chart(fig: go.Figure, *, height: int = 320, y_title: str = "") -> go.Figure:
@@ -186,7 +197,7 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
                 )
             )
             _style_chart(fig, height=320, y_title="Reviews")
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
 
     with right:
         st.subheader("Top Complaint Types")
@@ -214,7 +225,7 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
                 yaxis={"title": ""},
                 xaxis={"title": "Tagged reviews"},
             )
-            st.plotly_chart(fig_t, width="stretch")
+            st.plotly_chart(fig_t, width="stretch", config=CHART_CONFIG)
 
     st.subheader("Active Alerts Queue")
     f1, f2, f3, f4 = st.columns([1, 1, 1.3, 1.4])
@@ -241,6 +252,11 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
             or q_low in (a.get("complaint_type") or "").lower()
         ]
 
+    # Critical first, then spikes unlikely to be chance. The rest stay newest first.
+    alerts.sort(
+        key=lambda a: 0 if a["alert_severity"] == "critical" else 1 if (a["p_value"] or 1) < 0.05 else 2
+    )
+
     if not alerts:
         st.info("No alerts match your current filters.")
         return
@@ -255,7 +271,8 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
             "Count / Total": f"{a['complaint_count']} / {a['total_reviews']}",
             "Share": f"{a['complaint_share'] * 100:.1f}%",
             "3m Base": f"{a['baseline_avg_count']:.2f}",
-            "Rise": "New (0 base)" if a["is_cold_start"] else f"+{a['relative_rise'] * 100:.0f}%",
+            "Rise": "New (0 base)" if a["is_cold_start"] else f"{a['relative_rise'] * 100:+.0f}%",
+            "Signal": signal_strength(a["p_value"]),
             "Investigation": f"#{a['latest_investigation_id']}" if a.get("latest_investigation_id") else "None",
             "Status": badge(a["status"]),
             "Was It Real?": FEEDBACK_LABELS.get(a["feedback"], "Not reviewed"),
@@ -263,6 +280,10 @@ def _page_overview(client: ControlTowerClient, user: dict) -> None:
         for a in alerts
     ]
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    st.caption(
+        "Signal compares this month with the 3 months before using an exact test: strong means "
+        "under a 1% chance of a rise this large if nothing had changed, moderate under 5%."
+    )
 
     # Direct Alert -> Investigation action (approver only; enforced server-side)
     with st.container(border=True):
@@ -372,7 +393,7 @@ def _page_products(client: ControlTowerClient) -> None:
             fig.add_bar(x=df["month"], y=df["low_rating_1_2"], name="1–2★ reviews", marker_color=ACCENT_TEAL)
             fig.update_layout(barmode="overlay")
             _style_chart(fig, height=310, y_title="Reviews")
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig, width="stretch", config=CHART_CONFIG)
         else:
             st.info("No monthly history found.")
 
@@ -394,7 +415,7 @@ def _page_products(client: ControlTowerClient) -> None:
             fig_b.update_traces(textposition="outside", cliponaxis=False)
             _style_chart(fig_b, height=310)
             fig_b.update_layout(showlegend=False, hovermode="y unified", yaxis={"title": ""}, xaxis={"title": "Count"})
-            st.plotly_chart(fig_b, width="stretch")
+            st.plotly_chart(fig_b, width="stretch", config=CHART_CONFIG)
         else:
             st.info("No LLM complaint tags yet for this product.")
 
@@ -439,7 +460,7 @@ def _page_products(client: ControlTowerClient) -> None:
         fig_c.add_bar(name="Tagged complaints", x=display_df["Product"], y=display_df["Tagged Complaints"], marker_color=ACCENT_TEAL)
         fig_c.add_bar(name="Contextual FDA recalls", x=display_df["Product"], y=display_df["Contextual FDA"], marker_color=MUTED_SLATE)
         _style_chart(fig_c, height=260, y_title="Count")
-        st.plotly_chart(fig_c, width="stretch")
+        st.plotly_chart(fig_c, width="stretch", config=CHART_CONFIG)
 
 
 def _page_investigations(client: ControlTowerClient, user: dict) -> None:
@@ -504,6 +525,15 @@ def _page_investigations(client: ControlTowerClient, user: dict) -> None:
                         f"{human_complaint(r['complaint_type'])} · {v_label}"
                     )
                     st.markdown(f"> {r['exact_quote'] or r['text'][:220]}")
+                    for photo in r["photos"]:
+                        if not photo["problem_visible"]:
+                            note = "📷 No problem visible"
+                        elif photo["complaint_type"] == r["complaint_type"]:
+                            note = "📷 Photo shows the same problem"
+                        else:
+                            note = f"📷 Photo shows {human_complaint(photo['complaint_type'])}"
+                        st.caption(f"{note}: {photo['description']} (AI description)")
+                        st.link_button("Open Photo", photo["url"])
 
         st.subheader("Checker Audit & Objections")
         issues = chk.get("issues") or []
@@ -652,7 +682,7 @@ def _page_import(client: ControlTowerClient, user: dict) -> None:
                 "**Required columns:** `product_id`, `product_title`, `review_date` (YYYY-MM-DD), "
                 "`rating` (1 to 5), `review_text`\n\n"
                 "**Optional columns:** `brand` and `upc` (needed for recall checks), `review_title`, "
-                "`external_id`, `verified_purchase`\n\n"
+                "`external_id`, `verified_purchase`, `photo_urls` (up to 3 links, separated by spaces)\n\n"
                 "Save as UTF-8 CSV, up to 10,000 rows. Leave out customer names. Other columns are "
                 "ignored, and emails and phone numbers inside reviews are removed."
             )
@@ -756,7 +786,7 @@ def _page_quality(client: ControlTowerClient) -> None:
             )
             _style_chart(fig_q, height=280)
             fig_q.update_layout(hovermode="closest")
-            st.plotly_chart(fig_q, width="stretch")
+            st.plotly_chart(fig_q, width="stretch", config=CHART_CONFIG)
         else:
             st.info("No complaint tags yet.")
 

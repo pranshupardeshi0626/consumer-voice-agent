@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import random
 import time
+from collections.abc import Sequence
 
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-from cva.providers.base import EmptyReplyError, ProviderError, RateLimitError, TokenUsage
+from cva.providers.base import (
+    EmptyReplyError,
+    Image,
+    ProviderError,
+    RateLimitError,
+    TokenUsage,
+)
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -84,6 +91,7 @@ class GeminiLLMProvider:
         user_prompt: str,
         response_schema: type[BaseModel],
         temperature: float = 0.0,
+        images: Sequence[Image] = (),
     ) -> tuple[str, TokenUsage]:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -91,7 +99,10 @@ class GeminiLLMProvider:
             try:
                 response = self._client.models.generate_content(
                     model=self.model,
-                    contents=user_prompt,
+                    contents=[
+                        *(types.Part.from_bytes(data=d, mime_type=m) for d, m in images),
+                        user_prompt,
+                    ],
                     config=types.GenerateContentConfig(
                         system_instruction=system_prompt,
                         temperature=temperature,

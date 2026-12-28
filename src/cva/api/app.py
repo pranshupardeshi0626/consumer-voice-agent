@@ -526,6 +526,7 @@ def create_app() -> FastAPI:
                     "relative_rise": a.relative_rise,
                     "is_cold_start": a.relative_rise is None,
                     "share_delta": a.share_delta,
+                    "p_value": a.p_value,
                     "status": a.status,
                     "latest_investigation_id": latest_inv_id,
                     "feedback": feedback,
@@ -751,6 +752,16 @@ def create_app() -> FastAPI:
                 )
                 .where(Review.review_id.in_(rev_ids))
             ).all()
+            photos: dict[int, list[dict[str, Any]]] = {}
+            for p in db.execute(
+                text(
+                    "SELECT review_id, url, problem_visible, complaint_type, description"
+                    " FROM review_photos WHERE review_id = ANY(:ids) AND status = 'checked'"
+                    " ORDER BY photo_id"
+                ),
+                {"ids": rev_ids},
+            ).mappings():
+                photos.setdefault(p["review_id"], []).append(dict(p))
             seen: set[int] = set()
             for r, t in rows:
                 if r.review_id in seen:
@@ -767,6 +778,7 @@ def create_app() -> FastAPI:
                         "severity": t.severity if t else None,
                         "exact_quote": t.exact_quote if t else None,
                         "quote_verified": t.quote_verified if t else None,
+                        "photos": photos.get(r.review_id, []),
                     }
                 )
 

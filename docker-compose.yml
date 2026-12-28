@@ -95,6 +95,7 @@ services:
       ALERT_BASELINE_MONTHS: ${ALERT_BASELINE_MONTHS:-3}
       ALERT_SAFETY_MIN_COUNT: ${ALERT_SAFETY_MIN_COUNT:-1}
       ALERT_MIN_TAG_COVERAGE: ${ALERT_MIN_TAG_COVERAGE:-0.95}
+      PHOTO_ALLOWED_HOSTS: ${PHOTO_ALLOWED_HOSTS:-m.media-amazon.com,images-na.ssl-images-amazon.com}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       APP_URL: ${APP_URL:-}
     command: ["python", "scripts/run_worker.py"]
@@ -119,6 +120,7 @@ services:
         "--server.address=0.0.0.0",
         "--server.port=8501",
         "--server.headless=true",
+        "--client.toolbarMode=minimal",
       ]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]

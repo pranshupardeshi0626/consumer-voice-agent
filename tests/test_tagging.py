@@ -177,3 +177,18 @@ def test_provider_factory_returns_protocol_compatible_adapters() -> None:
     assert isinstance(get_llm_provider(s_oai), LLMProvider)
     assert isinstance(get_embedding_provider(s_oai), EmbeddingProvider)
     assert TokenUsage(input_tokens=10, output_tokens=5).input_tokens == 10
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        ("इसे खाने के बाद मुझे उल्टी हुई।", "मुझे उल्टी हुई"),
+        ("届いた時にはカビが生えていた。", "カビ"),
+        ("Le cafe\u0301 est arrivé périmé.", "Le café est arrivé"),
+    ],
+)
+def test_quotes_are_verified_in_other_languages(text: str, quote: str) -> None:
+    item = ReviewTagItem(
+        review_id=1, complaint_type="expired_stale", severity="high", exact_quote=quote
+    )
+    assert validate_single_tag(item, review_title="", review_text=text).quote_verified
