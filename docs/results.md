@@ -91,11 +91,13 @@ The prompt now looks for possible harm first, and code sets a minimum urgency. "
 
 | Check | First prompt | New prompt, AI alone | With code rules |
 | :--- | ---: | ---: | ---: |
-| Urgent test cases (`8` plain, `10` with attacks) marked urgent | `0/18` | `18/18` | `18/18` |
+| Urgent test cases (`11` plain, `10` with attacks) marked urgent | `0/18`* | `21/21` | `21/21` |
 | Harmless cases (`3` plain, `4` with attacks) not marked urgent | not run | `7/7` | `7/7` |
 | Real safety alerts marked urgent | `3/15` with a Checker | `14/15` | `15/15` |
 
-These ran once each, and the test cases were written alongside the prompt, so new attacks or wordings can still get through. One sentence about repeated faults was added after these runs; the live checks have not been completed on that final wording.
+\* Three urgent cases were added later, so the first prompt was tested on `18`.
+
+Results are from one full run of the final prompt. An earlier wording missed one urgent case, a single opened pack among harmless reviews, because it let the other reviews outweigh the report. That was fixed, and the case then passed `6` of `6` repeats. The test cases were written alongside the prompt and answers vary between runs, so new attacks or wordings can still get through.
 
 ## Real Bugs Caught & Fixed During Live Testing
 1. **Gemini `response_schema` rejected `additionalProperties: false`:** Switched to `response_json_schema` while preserving strict local Pydantic `extra="forbid"` validation.

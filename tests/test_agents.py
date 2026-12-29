@@ -209,6 +209,8 @@ def test_harm_claims_about_unknown_reviews_are_ignored() -> None:
         ("The cans had black mold", True),
         ("Caught fire in the microwave", True),
         ("Found pieces of glass", True),
+        ("The glass was shattered", True),
+        ("Lovely glass jar", False),
         ("CHOCKING hazard, he was choking", True),
         ("Arrived with a broken seal", True),
         ("I'm sick of this flavor", False),

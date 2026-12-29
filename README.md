@@ -20,7 +20,7 @@ Quality teams can't read thousands of reviews a month, so early signs of a bad b
 | **81.4% accuracy** | Complaint classification on 199 hand-labeled reviews, compared with 62.8% for a keyword baseline |
 | **99.3% verified quotes** | 2,427 of 2,444 AI-extracted quotes match the original review word for word |
 | **Under $0.01** | AI cost of each recent investigation, with a daily spending cap |
-| **200 automated tests** | Run in CI with real PostgreSQL, a dependency audit, and a full Docker startup |
+| **202 automated tests** | Run in CI with real PostgreSQL, a dependency audit, and a full Docker startup |
 
 ## How It Works
 

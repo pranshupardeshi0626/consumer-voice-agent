@@ -19,6 +19,7 @@ _DANGER_WORDS = re.compile(
     |salmonella|e\.?\s?coli|botulism|listeria|emergency\sroom|hives|anaphyla\w*|allergic\sreaction
     |mou?ld(?:y|ed)?|maggots?|worms?|larvae|weevils?|(?:cock)?roach(?:es)?|(?:human|long|blonde?)\shair|contaminat\w*|tainted
     |(?:pieces?|shards?|bits?|chunks?|slivers?)\sof\s(?:glass|metal|plastic|wood|wire|rubber|bone)
+    |(?:broken|shattered)\sglass|glass\s(?:\w+\s){0,2}(?:broken|shattered)
     |(?:broke|chipped|cracked)\s(?:my|a|his|her)\stooth|chock?(?:ed|ing)
     |caught\s(?:on\s)?fire|on\sfire|burst\sinto\sflames
     |tamper(?:ed|ing)|(?:broken|no|missing|open(?:ed)?)\s(?:safety\s)?seal|safety\sseal\s(?:was\s)?(?:broken|open|missing)
