@@ -9,12 +9,13 @@ from cva.agents.graph import build_investigation_graph
 from cva.agents.store import save_investigation
 from cva.config import get_settings
 from cva.db import get_conn
+from cva.detection.engine import SAFETY_TYPE
 from cva.providers.metering import metered_embedding, metered_llm
 from cva.rag.retriever import retrieve_evidence
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Investigator -> Checker -> Writer graph.")
+    parser = argparse.ArgumentParser(description="Investigate one product with AI.")
     parser.add_argument("--asin", type=str, required=True, help="parent_asin to investigate")
     parser.add_argument("--complaint-type", type=str, default="expired_stale")
     parser.add_argument("--query", type=str, required=True, help="Semantic query for pgvector")
@@ -62,8 +63,8 @@ def main() -> None:
                 "period_month": period_month.isoformat() if period_month else None,
                 "bundle": bundle,
                 "min_reviews": args.min_reviews,
+                "safety_alert": args.complaint_type == SAFETY_TYPE,
                 "max_retries": args.max_retries,
-                "max_steps": 6,
                 "retries_used": 0,
                 "steps_used": 0,
                 "trace": [],
@@ -79,9 +80,9 @@ def main() -> None:
 
     print(f"\n=== INVESTIGATION #{inv_id} ===")
     print(f"Steps used      : {result['steps_used']} | Retries used: {result['retries_used']}")
-    print(f"Checker verdict : {result['checker_output']['verdict']}")
-    print(f"Code/LLM issues : {result['checker_output']['issues']}")
-    print(f"Writer outcome  : {result['writer_output']['outcome']}")
+    print(f"Checks verdict  : {result['checker_output']['verdict']}")
+    print(f"Code issues     : {result['checker_output']['issues']}")
+    print(f"Outcome         : {result['writer_output']['outcome']}")
     print(f"Headline        : {result['writer_output']['headline']}")
     print(f"Action          : {result['writer_output']['recommended_action']}")
     print(f"Owner / Urgency : {result['writer_output']['owner_team']} / {result['writer_output']['urgency']}")

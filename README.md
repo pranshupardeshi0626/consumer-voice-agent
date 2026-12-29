@@ -20,7 +20,7 @@ Quality teams can't read thousands of reviews a month, so early signs of a bad b
 | **81.4% accuracy** | Complaint classification on 199 hand-labeled reviews, compared with 62.8% for a keyword baseline |
 | **99.3% verified quotes** | 2,427 of 2,444 AI-extracted quotes match the original review word for word |
 | **Under $0.01** | AI cost of each recent investigation, with a daily spending cap |
-| **174 automated tests** | Run in CI with real PostgreSQL, a dependency audit, and a full Docker startup |
+| **200 automated tests** | Run in CI with real PostgreSQL, a dependency audit, and a full Docker startup |
 
 ## How It Works
 
@@ -28,12 +28,12 @@ Quality teams can't read thousands of reviews a month, so early signs of a bad b
 flowchart LR
     A["Reviews<br/>dataset, CSV, webhook"] --> B["AI tagging<br/>quotes checked by code"]
     B --> C["Spike detection<br/>statistics, no AI"]
-    C --> D["3 AI agents<br/>investigate, check, write"]
+    C --> D["1 AI agent<br/>investigates, drafts next step"]
     D --> E["Human decision"]
     E -->|approved only| F["Ticket"]
 ```
 
-The three agents (LangGraph) work from similar reviews found by vector search, customer photos, and FDA recall records. Code blocks citations to records that were not in the evidence and recall claims for products that do not match.
+One agent investigates and drafts the recommendation in a single AI call. If the draft fails a code check, the same agent must fix it, or its action is withheld. Possible harm, such as illness, mold, or a broken seal, always gets at least high urgency from code, whatever the AI says. The agent (built with LangGraph) works from similar reviews found by vector search, customer photos, and FDA recall records. Code blocks citations to records that were not in the evidence and recall claims for products that do not match.
 
 | Alerts ranked by importance | Photo evidence beside a verified quote |
 | :---: | :---: |

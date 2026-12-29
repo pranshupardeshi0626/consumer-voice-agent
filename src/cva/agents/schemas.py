@@ -1,4 +1,4 @@
-"""Structured Pydantic contracts for Investigator, Checker, and Writer agents."""
+"""Structured Pydantic contracts for the Investigator agent."""
 
 from __future__ import annotations
 
@@ -20,6 +20,10 @@ class CitedClaim(BaseModel):
 class InvestigatorOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    possible_harm_ids: list[str] = Field(
+        default_factory=list,
+        description="source_ids of every review that may describe harm to a person. Fill this in first.",
+    )
     summary: str = Field(description="Concise summary of what the evidence shows.")
     hypotheses: list[CitedClaim] = Field(
         default_factory=list,
@@ -35,20 +39,13 @@ class InvestigatorOutput(BaseModel):
         description="True ONLY if a verified matched recall applies to this exact product."
     )
     evidence_sufficient: bool = Field(
-        description="False if sample size or clarity is too weak to conclude a likely cause."
+        description="False if the evidence is too weak to support the recommended action."
     )
 
 
-class CheckerOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    verdict: Literal["pass", "revise", "insufficient_evidence"]
-    issues: list[str] = Field(default_factory=list)
-    challenged_claims: list[str] = Field(default_factory=list)
-    guidance: str = Field(default="")
-
-
 class WriterOutput(BaseModel):
+    """The recommendation shown to the human reviewer."""
+
     model_config = ConfigDict(extra="forbid")
 
     outcome: Literal["action_recommended", "insufficient_evidence"]
@@ -61,3 +58,12 @@ class WriterOutput(BaseModel):
     cited_sources: list[str] = Field(default_factory=list)
     rationale: str
     caveats: list[str] = Field(default_factory=list)
+
+
+class InvestigationDraft(BaseModel):
+    """What the Investigator returns in one call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    findings: InvestigatorOutput
+    recommendation: WriterOutput

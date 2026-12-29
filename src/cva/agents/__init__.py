@@ -1,1 +1,1 @@
-"""Phase 6: LangGraph multi-agent investigation workflow (Investigator -> Checker -> Writer)."""
+"""Phase 6: LangGraph investigation workflow (one AI agent, then code checks and safety rules)."""

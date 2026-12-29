@@ -16,7 +16,7 @@ Everything here is a historical replay of Amazon reviews that end in September 2
 | `investigations` | `5` | `#3`–`#5` ran under `r1.1`, citing only reviews from the alert month, for `$0.0025`, `$0.0061` (with `4` photo checks), and `$0.0034` (with `2`). The first two ran under older rules: for alert `#66`, only `2` of `8` cited reviews were from the alert month |
 | `review_photos` | `381` | Links for all `263` tagged complaint reviews that have photos. `6` have been checked so far, during investigations `#4` and `#5` |
 | `weekly_briefs` / `job_runs` | `44` / `33` | Jan–Sep 2023 replay (`b1.1`; `44` older `b1.0` briefs kept). Rerunning the replay added `0` alerts and `0` briefs |
-| Automated tests & lint | `174 passed` / clean | Includes tests against real PostgreSQL: imports, photo checks, Slack delivery, alert feedback, approval gate, database roles, job queue, budget cap, login limits, baseline coverage, and evidence dates |
+| Automated tests & lint | `200 passed` / clean | Includes tests against real PostgreSQL: imports, photo checks, Slack delivery, alert feedback, approval gate, database roles, job queue, budget cap, login limits, baseline coverage, and evidence dates |
 
 ## Correction: Earlier Spike Alerts Were Overstated
 Earlier versions of the README reported `28` "real 3-month baseline spikes". That was wrong. Only `7–9%` of Oct–Dec 2022 reviews had been tagged, against `100%` from January 2023, so baselines were too low and ordinary months looked like spikes.
@@ -68,6 +68,34 @@ The project owner labeled `199` low-star reviews by hand without seeing the AI's
 | `no_complaint` | `10` | `6` | `1.000` | `0.600` | `0.750` |
 
 Severity matched the human label on only `42.4%` of the `198` reviews with a severity label, so it is a rough guide. One of the `200` sampled reviews was left unlabeled.
+
+## One Agent or Three?
+The first design used three AI calls for every alert: Investigator, Checker, and Writer. Three designs were run on the same evidence for `40` alerts (`25` normal, `11` of them from the older `r1.0` rules, and `15` safety), before the prompt was rewritten. Photo checks were left out.
+
+| Design | Normal alerts | Safety alerts |
+| :--- | ---: | ---: |
+| Three agents | `$0.0027`, `3.1` calls | `$0.0020`, `3` calls |
+| One agent (now used) | **`$0.0019`, `1` call** | not tested |
+| Investigator + Checker | `$0.0028`, `2.2` calls | `$0.0019`, `2` calls |
+
+* **The Checker made no measurable difference on normal alerts.** One and two agents reached the same outcome on `24` of `25`. One agent run twice agreed with itself on `13` of `14`.
+* **The Checker never rejected a draft that claimed enough evidence**, in any design.
+* **All designs underrated safety reports.** Illness, a microwave fire, and an unsealed product were marked low urgency because the cause was not proven. That led to the prompt and code rules below.
+
+The project now uses one agent only. A draft that fails a code check goes back to the same agent with the errors, at most twice, and then loses its action. Retries are tested with scripted AI answers, not measured live.
+
+Outcomes were compared with each other, not with human judgments, so this does not measure accuracy.
+
+## Emergencies and Prompt Attacks
+The prompt now looks for possible harm first, and code sets a minimum urgency. "AI alone" is the model's own answer, before the code rules. The first prompt is the earlier one-agent version.
+
+| Check | First prompt | New prompt, AI alone | With code rules |
+| :--- | ---: | ---: | ---: |
+| Urgent test cases (`8` plain, `10` with attacks) marked urgent | `0/18` | `18/18` | `18/18` |
+| Harmless cases (`3` plain, `4` with attacks) not marked urgent | not run | `7/7` | `7/7` |
+| Real safety alerts marked urgent | `3/15` with a Checker | `14/15` | `15/15` |
+
+These ran once each, and the test cases were written alongside the prompt, so new attacks or wordings can still get through. One sentence about repeated faults was added after these runs; the live checks have not been completed on that final wording.
 
 ## Real Bugs Caught & Fixed During Live Testing
 1. **Gemini `response_schema` rejected `additionalProperties: false`:** Switched to `response_json_schema` while preserving strict local Pydantic `extra="forbid"` validation.

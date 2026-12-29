@@ -135,7 +135,7 @@ def _investigate(
     conn: psycopg.Connection, alert_id: int, settings: Settings, emb: Any, llm: Any
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     alert = conn.execute(
-        "SELECT a.alert_id, a.parent_asin, a.complaint_type, a.period_month, a.p_value,"
+        "SELECT a.alert_id, a.parent_asin, a.complaint_type, a.period_month, a.p_value, a.alert_severity,"
         " p.title, p.brand"
         " FROM alerts a JOIN products p USING (parent_asin) WHERE a.alert_id = %s",
         (alert_id,),
@@ -164,8 +164,9 @@ def _investigate(
             "period_month": alert["period_month"].isoformat(),
             "bundle": bundle,
             "min_reviews": 1 if alert["complaint_type"] == SAFETY_TYPE else 2,
+            "safety_alert": alert["complaint_type"] == SAFETY_TYPE,
+            "critical_alert": alert["alert_severity"] == "critical",
             "max_retries": 2,
-            "max_steps": 6,
             "retries_used": 0,
             "steps_used": 0,
             "trace": [],

@@ -50,7 +50,7 @@ All ports are open to this computer only. For public access, point a domain at t
 # Phase 5: Embed tagged reviews into pgvector + sync all 30 products on openFDA
 .venv\Scripts\python.exe scripts/run_rag_sync.py --embed-tagged --embed-limit 1500 --batch-size 50 --sync-fda --fda-products 30 --no-fda-key
 
-# Phase 6: Run LangGraph investigation (Investigator -> Checker -> Writer)
+# Phase 6: Run LangGraph investigation (one AI agent -> code checks -> safety rules)
 .venv\Scripts\python.exe scripts/run_investigation.py --asin B00347UJQQ --complaint-type expired_stale --query "expired stale packaging unsealed"
 
 # Phase 9: Run idempotent APScheduler historical replay

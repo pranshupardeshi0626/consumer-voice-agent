@@ -238,20 +238,21 @@ class _FakeLLM:
         if self.error:
             raise self.error
         fields = {
-            "InvestigatorOutput": {
-                "summary": "s",
-                "recall_assessment": "none",
-                "claims_recall_applies": False,
-                "evidence_sufficient": False,
-            },
-            "CheckerOutput": {"verdict": "insufficient_evidence"},
-            "WriterOutput": {
-                "outcome": "insufficient_evidence",
-                "headline": "h",
-                "recommended_action": "a",
-                "owner_team": "QA",
-                "urgency": "low",
-                "rationale": "r",
+            "InvestigationDraft": {
+                "findings": {
+                    "summary": "s",
+                    "recall_assessment": "none",
+                    "claims_recall_applies": False,
+                    "evidence_sufficient": False,
+                },
+                "recommendation": {
+                    "outcome": "insufficient_evidence",
+                    "headline": "h",
+                    "recommended_action": "a",
+                    "owner_team": "QA",
+                    "urgency": "low",
+                    "rationale": "r",
+                },
             },
         }[response_schema.__name__]
         return response_schema(**fields).model_dump_json(), TokenUsage(10, 5)
@@ -285,6 +286,37 @@ def test_two_workers_never_take_the_same_job(conn, db_url, alert) -> None:
     with ThreadPoolExecutor(8) as pool:
         got = [j for j in pool.map(claim, "abcdefgh") if j]
     assert len(got) == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "severity", "urgency"),
+    [
+        ("expired_stale", "high", "low"),
+        ("safety_illness", "high", "high"),
+        ("safety_illness", "critical", "critical"),
+    ],
+)
+def test_one_ai_call_and_code_sets_the_safety_urgency(
+    conn, settings, asin, alert, kind, severity, urgency
+) -> None:
+    conn.execute(
+        "UPDATE alerts SET complaint_type = %s, alert_severity = %s WHERE alert_id = %s",
+        (kind, severity, alert),
+    )
+    month = conn.execute(
+        "SELECT period_month FROM alerts WHERE alert_id = %s", (alert,)
+    ).fetchone()["period_month"]
+    for _ in range(2):
+        _review(conn, asin, month, tag=kind, vec=True)
+    jobs.enqueue_investigation(conn, alert_id=alert, requested_by="a")
+    llm = _FakeLLM()
+    assert jobs.run_job(settings, jobs.claim_job(conn, "w"), _providers(llm)) == "completed"
+    assert llm.calls == 1
+    conn.rollback()
+    rec = conn.execute(
+        "SELECT recommendation_json AS r FROM investigations WHERE alert_id = %s", (alert,)
+    ).fetchone()["r"]
+    assert rec["urgency"] == urgency
 
 
 def test_job_saves_its_investigation_and_links_the_alert(conn, settings, alert) -> None:
@@ -350,13 +382,13 @@ def test_budget_stops_calls_before_they_are_made(conn, settings) -> None:
     capped = settings.model_copy(update={"llm_daily_budget_usd": 0.00001})
     metered = MeteredLLM(llm, UsageMeter(capped, "budget_test"))
     call = {"system_prompt": "s", "user_prompt": "u"}
-    from cva.agents.schemas import CheckerOutput
+    from cva.agents.schemas import InvestigationDraft
 
     conn.execute("DELETE FROM llm_usage_logs")
     conn.commit()
-    metered.generate_structured(response_schema=CheckerOutput, **call)
+    metered.generate_structured(response_schema=InvestigationDraft, **call)
     with pytest.raises(BudgetExceededError):
-        metered.generate_structured(response_schema=CheckerOutput, **call)
+        metered.generate_structured(response_schema=InvestigationDraft, **call)
     assert llm.calls == 1
     row = conn.execute(
         "SELECT task_name, input_tokens, output_tokens FROM llm_usage_logs"

@@ -465,7 +465,7 @@ def _page_products(client: ControlTowerClient) -> None:
 
 def _page_investigations(client: ControlTowerClient, user: dict) -> None:
     st.title("Alert Investigation")
-    st.caption("Review the multi-agent finding, verbatim evidence quotes, Checker audit, and record your human decision.")
+    st.caption("Review the AI finding, verbatim evidence quotes, and check results, then record your human decision.")
     invs = client.list_investigations()["items"]
     if not invs:
         st.info("No investigations yet. Launch one from **Overview → Active Alerts Queue**.")
@@ -535,14 +535,19 @@ def _page_investigations(client: ControlTowerClient, user: dict) -> None:
                         st.caption(f"{note}: {photo['description']} (AI description)")
                         st.link_button("Open Photo", photo["url"])
 
-        st.subheader("Checker Audit & Objections")
+        st.subheader("Checks & Objections")
+        if chk.get("ai_reviewed", True):  # Older investigations always had a second AI review
+            st.caption("Checked by code and by a second AI agent.")
+        else:
+            st.caption("Checked by code. If a check fails, the AI agent must fix its draft or lose its action.")
         issues = chk.get("issues") or []
         if issues:
             st.warning(f"Verdict: **{badge(chk.get('verdict'))}** — {len(issues)} issue(s) flagged")
             for iss in issues:
                 st.write(f"• {iss}")
         else:
-            st.success(f"Verdict: **{badge(chk.get('verdict'))}** — All cited IDs and recall claims passed checks.")
+            show = st.success if chk.get("verdict") == "pass" else st.warning
+            show(f"Verdict: **{badge(chk.get('verdict'))}** — All cited IDs and recall claims passed checks.")
 
     with side_col:
         st.subheader("Human Decision Gate")
